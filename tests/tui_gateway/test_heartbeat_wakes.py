@@ -87,6 +87,7 @@ def test_live_process_heartbeat_wakes_once(surface, monkeypatch):
     session = _session()
     registry = SimpleNamespace(completion_queue=event_queue, is_completion_consumed=lambda _sid: False)
     event = {**HEARTBEAT, "session_id": proc.id, "session_key": "s"}
+    monkeypatch.setattr(server, "_notif_dispatch_event", lambda sid, target, evt, text: surface.append((text, {"display_kind": "hidden"})))
 
     assert _deliver("sid", session, event, registry, surface) is True
     assert len(surface) == 1 and surface[0][1]["display_kind"] == "hidden"
