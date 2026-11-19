@@ -21,6 +21,7 @@ from tui_gateway import server
 HEARTBEAT = {"type": "heartbeat", "session_id": "proc_hb", "seq": 2, "elapsed": 130.0, "interval": 60,
              "command": "npm test", "output": "1 failing\n"}
 COMPLETION = {"type": "completion", "session_id": "proc_done", "command": "npm test", "exit_code": 1}
+TERMINAL_SUCCESS = {"type": "completion", "session_id": "proc_success", "command": "npm test", "exit_code": 0}
 TERMINAL_ERROR = {"type": "completion", "session_id": "proc_error", "command": "npm test", "exit_code": 1,
                   "error": "worker failed"}
 DELEGATION = {"type": "async_delegation", "delegation_id": "d1", "session_key": "s", "results": []}
@@ -81,18 +82,23 @@ def test_live_process_heartbeat_wakes_once(surface, monkeypatch):
 
     event_queue = queue.Queue()
     monkeypatch.setattr(process_registry, "completion_queue", event_queue)
+    running = {}
+    monkeypatch.setattr(process_registry, "_running", running)
     proc = ProcessSession(id="live-hb", command="npm test", session_key="s", owner_task_id="s",
                          started_at=time.time(), notify_on_complete=True)
-    process_registry._running[proc.id] = proc
+    running[proc.id] = proc
     session = _session()
-    registry = SimpleNamespace(completion_queue=event_queue, is_completion_consumed=lambda _sid: False)
+    registry = SimpleNamespace(completion_queue=event_queue, is_completion_consumed=lambda _sid: False,
+                               get=process_registry.get)
     event = {**HEARTBEAT, "session_id": proc.id, "session_key": "s"}
-    monkeypatch.setattr(server, "_notif_dispatch_event", lambda sid, target, evt, text: surface.append((text, {"display_kind": "hidden"})))
+    monkeypatch.setattr(server, "_notif_dispatch_event", lambda sid, target, evt, text: surface.append((text, {"display_kind": "hidden"})) or True)
 
     assert _deliver("sid", session, event, registry, surface) is True
     assert len(surface) == 1 and surface[0][1]["display_kind"] == "hidden"
     assert session["running"] is True
-    process_registry._running.pop(proc.id, None)
+    assert running == {proc.id: proc}
+    assert _deliver("sid", session, dict(event), registry, surface) is True
+    assert len(surface) == 1, "an already delivered live heartbeat must not wake twice"
 
 
 def test_stale_heartbeat_after_process_exit_does_not_wake(surface, monkeypatch):
@@ -100,17 +106,21 @@ def test_stale_heartbeat_after_process_exit_does_not_wake(surface, monkeypatch):
 
     event_queue = queue.Queue()
     monkeypatch.setattr(process_registry, "completion_queue", event_queue)
+    running = {}
+    monkeypatch.setattr(process_registry, "_running", running)
     proc = ProcessSession(id="stale-hb", command="npm test", session_key="s", owner_task_id="s",
                          started_at=time.time(), notify_on_complete=True)
-    process_registry._running[proc.id] = proc
+    running[proc.id] = proc
     proc.exited = True
     session = _session()
-    registry = SimpleNamespace(completion_queue=event_queue, is_completion_consumed=lambda _sid: False)
+    registry = SimpleNamespace(completion_queue=event_queue, is_completion_consumed=lambda _sid: False,
+                               get=process_registry.get)
     event = {**HEARTBEAT, "session_id": proc.id, "session_key": "s"}
 
     assert _deliver("sid", session, event, registry, surface) is True
     assert surface == [] and session["running"] is False, "an exited process heartbeat must not wake the model"
-    process_registry._running.pop(proc.id, None)
+    assert event_queue.empty()
+    assert running == {proc.id: proc}
 
 
 def test_terminal_completion_and_error_still_deliver(surface, monkeypatch):
@@ -122,7 +132,7 @@ def test_terminal_completion_and_error_still_deliver(surface, monkeypatch):
     accepted = []
     monkeypatch.setattr(server, "_notif_submit", lambda *a, **k: accepted.append((a, k)) or True)
 
-    for event in (COMPLETION, TERMINAL_ERROR):
+    for event in (TERMINAL_SUCCESS, TERMINAL_ERROR):
         session = _session()
         assert server._notif_handle_event("sid", session, dict(event), set(), registry, lambda e: "terminal result", None)
         assert session["running"] is True

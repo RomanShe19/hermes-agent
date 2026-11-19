@@ -645,7 +645,7 @@ def _background_notifications_off(session: dict) -> bool:
     return raw is False or str(raw or "").strip().lower() == "off"
 
 
-def _notif_dispatch_event(sid: str, session: dict, evt: dict, text: str) -> None:
+def _notif_dispatch_event(sid: str, session: dict, evt: dict, text: str) -> bool:
     """Run the claimed (running=True) agent turn for one notification event."""
     from tools.async_delegation import claim_event_delivery, complete_event_delivery, release_event_delivery
     turn_claim = session.get("_notif_turn_claim")
@@ -659,7 +659,7 @@ def _notif_dispatch_event(sid: str, session: dict, evt: dict, text: str) -> None
         # the target. No turn will run, and nothing else clears ``running``: a busy session is exempt
         # from the reaper, keeps its lease, and never reaches its bot mailbox again.
         _notif_release_claim(session, turn_claim)
-        return
+        return False
     evt_type = evt.get("type")
     kwargs: dict = {}
     if evt_type == "async_delegation":
@@ -678,11 +678,23 @@ def _notif_dispatch_event(sid: str, session: dict, evt: dict, text: str) -> None
                              "notification poller dispatch failed", report_ownership_refusal=False, **kwargs):
             _notif_defer_event(evt, claim)
             _notif_refusal_backoff(session)  # requeued: queue.get(timeout=...) would never wait
-            return
+            return False
     except Exception:
         release_event_delivery(evt, claim)
-        return
+        return False
     complete_event_delivery(evt, claim)
+    return True
+
+
+def _notif_heartbeat_obsolete(evt: dict, emitted: set, registry) -> bool:
+    """Busy turns can defer a running snapshot until after that process has exited."""
+    if evt.get("type") != "heartbeat":
+        return False
+    process = registry.get(evt.get("session_id", "")) if hasattr(registry, "get") else None
+    if process is None:
+        return not hasattr(registry, "get")
+    delivered = ("delivered", *_notification_event_dedup_key(evt))
+    return process.exited or delivered in emitted
 
 
 def _notif_handle_event(sid, session, evt, emitted, registry, fmt, deferred, completions=None, *, owned=False) -> bool:
@@ -704,6 +716,8 @@ def _notif_handle_event(sid, session, evt, emitted, registry, fmt, deferred, com
         return True
     if not owned and _notification_event_requires_owner(evt) and not _session_owns_notification_event(sid, session, evt):
         _notif_unowned_event(sid, evt, deferred)
+        return True
+    if _notif_heartbeat_obsolete(evt, emitted, registry):
         return True
     if evt_type == "completion" and registry.is_completion_consumed(evt.get("session_id", "")):
         return True
@@ -735,7 +749,11 @@ def _notif_handle_event(sid, session, evt, emitted, registry, fmt, deferred, com
             return False
         time.sleep(0.25)  # back off: the re-queued event keeps the queue non-empty, else this loop spins at 100% CPU
         return True
-    _notif_dispatch_event(sid, session, evt, text)
+    if _notif_heartbeat_obsolete(evt, emitted, registry):
+        _notif_release_turn(session)
+        return True
+    if _notif_dispatch_event(sid, session, evt, text) and evt_type == "heartbeat":
+        emitted.add(("delivered", *dedup_key))
     return True
 
 
