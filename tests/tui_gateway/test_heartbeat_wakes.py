@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import queue
 import threading
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -20,6 +21,8 @@ from tui_gateway import server
 HEARTBEAT = {"type": "heartbeat", "session_id": "proc_hb", "seq": 2, "elapsed": 130.0, "interval": 60,
              "command": "npm test", "output": "1 failing\n"}
 COMPLETION = {"type": "completion", "session_id": "proc_done", "command": "npm test", "exit_code": 1}
+TERMINAL_ERROR = {"type": "completion", "session_id": "proc_error", "command": "npm test", "exit_code": 1,
+                  "error": "worker failed"}
 DELEGATION = {"type": "async_delegation", "delegation_id": "d1", "session_key": "s", "results": []}
 
 
@@ -67,3 +70,59 @@ def test_off_mutes_process_wakes_but_subagent_results_still_land(surface, tmp_pa
 
     assert server._notif_handle_event("sid", session, dict(DELEGATION), set(), registry, lambda e: "t", completions) is True
     assert [kw["display_kind"] for _, kw in surface] == ["async_delegation_complete"]
+
+
+def _deliver(sid, session, event, registry, surface):
+    return server._notif_handle_event(sid, session, event, set(), registry, lambda e: "process output", None)
+
+
+def test_live_process_heartbeat_wakes_once(surface, monkeypatch):
+    from tools.process_registry import ProcessSession, process_registry
+
+    event_queue = queue.Queue()
+    monkeypatch.setattr(process_registry, "completion_queue", event_queue)
+    proc = ProcessSession(id="live-hb", command="npm test", session_key="s", owner_task_id="s",
+                         started_at=time.time(), notify_on_complete=True)
+    process_registry._running[proc.id] = proc
+    session = _session()
+    registry = SimpleNamespace(completion_queue=event_queue, is_completion_consumed=lambda _sid: False)
+    event = {**HEARTBEAT, "session_id": proc.id, "session_key": "s"}
+
+    assert _deliver("sid", session, event, registry, surface) is True
+    assert len(surface) == 1 and surface[0][1]["display_kind"] == "hidden"
+    assert session["running"] is True
+    process_registry._running.pop(proc.id, None)
+
+
+def test_stale_heartbeat_after_process_exit_does_not_wake(surface, monkeypatch):
+    from tools.process_registry import ProcessSession, process_registry
+
+    event_queue = queue.Queue()
+    monkeypatch.setattr(process_registry, "completion_queue", event_queue)
+    proc = ProcessSession(id="stale-hb", command="npm test", session_key="s", owner_task_id="s",
+                         started_at=time.time(), notify_on_complete=True)
+    process_registry._running[proc.id] = proc
+    proc.exited = True
+    session = _session()
+    registry = SimpleNamespace(completion_queue=event_queue, is_completion_consumed=lambda _sid: False)
+    event = {**HEARTBEAT, "session_id": proc.id, "session_key": "s"}
+
+    assert _deliver("sid", session, event, registry, surface) is True
+    assert surface == [] and session["running"] is False, "an exited process heartbeat must not wake the model"
+    process_registry._running.pop(proc.id, None)
+
+
+def test_terminal_completion_and_error_still_deliver(surface, monkeypatch):
+    from tools.process_registry import process_registry
+
+    event_queue = queue.Queue()
+    monkeypatch.setattr(process_registry, "completion_queue", event_queue)
+    registry = SimpleNamespace(completion_queue=event_queue, is_completion_consumed=lambda _sid: False)
+    accepted = []
+    monkeypatch.setattr(server, "_notif_submit", lambda *a, **k: accepted.append((a, k)) or True)
+
+    for event in (COMPLETION, TERMINAL_ERROR):
+        session = _session()
+        assert server._notif_handle_event("sid", session, dict(event), set(), registry, lambda e: "terminal result", None)
+        assert session["running"] is True
+    assert len(accepted) == 2, "success and error terminal results each remain deliverable"
