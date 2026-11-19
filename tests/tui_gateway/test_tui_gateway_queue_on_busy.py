@@ -714,6 +714,103 @@ def test_drain_releases_running_on_dispatch_failure(monkeypatch):
     assert session["running"] is False
 
 
+def test_drain_stop_after_claim_cancels_prompt_without_requeue(monkeypatch):
+    """An explicit Stop discards its claimed prompt, unlike compression."""
+    session = _session(
+        queued_prompt={"text": "B", "transport": "ws-1"},
+        queued_prompts=[{"text": "C", "transport": "ws-1"}],
+    )
+    claimed = threading.Event()
+    resume = threading.Event()
+    dispatched = []
+
+    def pause_after_claim(_session):
+        # Called after claim; hold the real drain before its dispatch checks.
+        assert session["running"] is True
+        assert session.get("queued_prompt") == {"text": "C", "transport": "ws-1"}
+        claimed.set()
+        assert resume.wait(2), "test did not release drain barrier"
+        return False
+
+    monkeypatch.setattr(server, "_session_uses_compute_host", pause_after_claim)
+    monkeypatch.setattr(
+        server, "_run_prompt_submit",
+        lambda *args, **kwargs: dispatched.append(args[3]),
+    )
+
+    drain = threading.Thread(
+        target=server._drain_queued_prompt,
+        args=("r1", "sid", session),
+    )
+    drain.start()
+    assert claimed.wait(2), "drain did not reach post-claim barrier"
+    # Exercise the actual Stop cancellation owner while B is claimed and C is
+    # still queued. The explicit cancellation must discard both envelopes.
+    with session["history_lock"]:
+        session["_turn_cancel_requested"] = True
+        session["queued_prompt"] = None
+        session.pop("queued_prompts", None)
+        session["_queued_prompt_generation"] = int(
+            session.get("_queued_prompt_generation", 0)
+        ) + 1
+    resume.set()
+    drain.join(2)
+
+    assert not drain.is_alive(), "drain did not finish"
+    assert dispatched == [], "Stop-cancelled B must not dispatch"
+    assert session["running"] is False
+    assert session.get("queued_prompt") is None, "Stop must not requeue claimed B"
+    assert not session.get("queued_prompts"), "Stop must discard C too"
+
+    # A newly authorized turn can enqueue and dispatch independently.
+    session["_turn_cancel_requested"] = False
+    session["running"] = False
+    server._enqueue_prompt(session, "D", "ws-1")
+    monkeypatch.setattr(server, "_session_uses_compute_host", lambda _session: False)
+    assert server._drain_queued_prompt("r2", "sid", session) is True
+    assert dispatched == ["D"]
+
+
+def test_compression_during_claim_preserves_authorized_fifo(monkeypatch):
+    """A generation bump from compression restores B ahead of C."""
+    session = _session(
+        queued_prompt={"text": "B", "transport": "ws-1"},
+        queued_prompts=[{"text": "C", "transport": "ws-1"}],
+    )
+    claimed = threading.Event()
+    resume = threading.Event()
+    dispatched = []
+
+    def compress_after_claim(_session):
+        assert session["running"] is True
+        assert session.get("queued_prompt") == {"text": "C", "transport": "ws-1"}
+        claimed.set()
+        assert resume.wait(2), "test did not release drain barrier"
+        return False
+
+    monkeypatch.setattr(server, "_session_uses_compute_host", compress_after_claim)
+    monkeypatch.setattr(
+        server, "_run_prompt_submit",
+        lambda *args, **kwargs: dispatched.append(args[3]),
+    )
+    drain = threading.Thread(
+        target=server._drain_queued_prompt,
+        args=("r1", "sid", session),
+    )
+    drain.start()
+    assert claimed.wait(2), "drain did not reach post-claim barrier"
+    # Compression invalidates the claim but retains authorization and FIFO.
+    session["_queued_prompt_generation"] = 1
+    resume.set()
+    drain.join(2)
+
+    assert not drain.is_alive(), "drain did not finish"
+    assert dispatched == []
+    assert session["running"] is False
+    assert session.get("queued_prompt") == {"text": "B", "transport": "ws-1"}
+    assert session.get("queued_prompts") == [{"text": "C", "transport": "ws-1"}]
+
+
 def test_drain_does_not_dispatch_a_prompt_cancelled_after_claim(monkeypatch):
     """Generation cancel aborts dispatch but must restore the claimed head.
 
