@@ -462,6 +462,7 @@ def _drain_queued_prompt(rid, sid: str, session: dict) -> bool:
         if not admitted or session.get("_closing") or not (queued := session.get("queued_prompt")) or session.get("running"):
             return False
         queue_generation = int(session.get("_queued_prompt_generation", 0))
+        cancel_generation = int(session.get("_turn_cancel_generation", 0))
         _ac_set_queue(session, session.get("queued_prompts") or [])
         session["running"] = True
         session["_notif_turn_claim"] = claim = object()  # the exception release below frees only this claim
@@ -474,13 +475,17 @@ def _drain_queued_prompt(rid, sid: str, session: dict) -> bool:
             _attach_session_transport(session, queued_transport)
     use_compute_host = _session_uses_compute_host(session)
     with session["history_lock"]:
+        if (int(session.get("_turn_cancel_generation", 0)) != cancel_generation
+                or session.get("_notif_turn_claim") is not claim):
+            # A Stop revokes this claim even if a fresh admission has since cleared its latch.
+            # A newer claim owns running/queue state and must not be cleared by this stale drain.
+            return True
         if int(session.get("_queued_prompt_generation", 0)) != queue_generation:
-            # Generation bump cancelled the claim (Stop, compress re-anchor, …): don't dispatch, but restore the
-            # envelope (claimed head first, then whatever advanced into the slot) so a legitimate follow-up isn't dropped.
-            # See #84417.
+            # Compression invalidates the old-session claim but preserves the authorized FIFO.
             advanced = session.get("queued_prompt")
             _ac_set_queue(session, [queued, *([advanced] if advanced else []), *(session.get("queued_prompts") or [])])
             session["running"] = False
+            session.pop("_notif_turn_claim", None)
             return True
     kwargs: dict = {"queued_prompt_generation": queue_generation}
     if queued.get("image_paths"):

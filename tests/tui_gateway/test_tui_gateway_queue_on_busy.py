@@ -744,31 +744,44 @@ def test_drain_stop_after_claim_cancels_prompt_without_requeue(monkeypatch):
     )
     drain.start()
     assert claimed.wait(2), "drain did not reach post-claim barrier"
-    # Exercise the actual Stop cancellation owner while B is claimed and C is
-    # still queued. The explicit cancellation must discard both envelopes.
-    with session["history_lock"]:
-        session["_turn_cancel_requested"] = True
-        session["queued_prompt"] = None
-        session.pop("queued_prompts", None)
-        session["_queued_prompt_generation"] = int(
-            session.get("_queued_prompt_generation", 0)
-        ) + 1
-    resume.set()
-    drain.join(2)
+    # Exercise the shared cancellation owner while B is claimed and C is
+    # still queued; Stop discards both envelopes.
+    monkeypatch.setattr(server, "_session_uses_compute_host", lambda _session: False)
+    server._interrupt_session_turn("sid", session)
 
-    assert not drain.is_alive(), "drain did not finish"
+    assert drain.is_alive(), "drain unexpectedly passed its barrier"
     assert dispatched == [], "Stop-cancelled B must not dispatch"
     assert session["running"] is False
     assert session.get("queued_prompt") is None, "Stop must not requeue claimed B"
     assert not session.get("queued_prompts"), "Stop must discard C too"
 
-    # A newly authorized turn can enqueue and dispatch independently.
-    session["_turn_cancel_requested"] = False
-    session["running"] = False
+    # Fresh admission clears the Stop latch and admits D while stale B is paused.
+    admitted = threading.Event()
+    release_admission = threading.Event()
+    def admit_new_turn(_rid, _sid, _session, _text, **_kwargs):
+        session["running"] = True
+        session["_turn_cancel_requested"] = False
+        session.pop("queued_prompts", None)
+        session["queued_prompt"] = None
+        admitted.set()
+        assert release_admission.wait(2), "test did not release new-turn barrier"
+        session["running"] = False
+
+    monkeypatch.setattr(server, "_run_prompt_submit", admit_new_turn)
     server._enqueue_prompt(session, "D", "ws-1")
     monkeypatch.setattr(server, "_session_uses_compute_host", lambda _session: False)
-    assert server._drain_queued_prompt("r2", "sid", session) is True
-    assert dispatched == ["D"]
+    new_drain = threading.Thread(target=server._drain_queued_prompt, args=("r2", "sid", session))
+    new_drain.start()
+    assert admitted.wait(2), "new turn was not admitted"
+    assert session["running"] is True
+    resume.set()
+    drain.join(2)
+    assert not drain.is_alive(), "stale drain did not finish"
+    assert session["running"] is True, "stale drain must not clear the new turn"
+    release_admission.set()
+    new_drain.join(2)
+    assert not new_drain.is_alive(), "new drain did not finish"
+    assert dispatched == []
 
 
 def test_compression_during_claim_preserves_authorized_fifo(monkeypatch):
