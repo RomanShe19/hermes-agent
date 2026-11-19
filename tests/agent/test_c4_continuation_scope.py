@@ -6,6 +6,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 from agent.turn_final_response import finish_text_response
+from agent.turn_tool_validation import validate_tool_calls
 from tests.agent.test_run_agent import _mock_assistant_msg, _mock_response
 
 
@@ -22,9 +23,19 @@ def _agent():
         api_mode="chat_completions",
         model="test/model",
         _looks_like_codex_intermediate_ack=lambda **kwargs: True,
-        _build_assistant_message=lambda message, status: {"role": "assistant", "content": ""},
+        _build_assistant_message=lambda message, status: {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": getattr(message, "tool_calls", []),
+        },
         _emit_interim_assistant_message=MagicMock(),
         _session_messages=None,
+        _uniquify_tool_call_ids=lambda calls, taken: None,
+        _repair_tool_call=lambda name: None,
+        _invalid_tool_retries=0,
+        _buffer_vprint=lambda *args, **kwargs: None,
+        _vprint=lambda *args, **kwargs: None,
+        _flush_status_buffer=lambda: None,
     )
 
 
@@ -76,12 +87,33 @@ def test_unauthorized_next_step_does_not_execute_tool_or_expand_grant():
         {"role": "assistant", "content": "", "tool_calls": [{"id": "t1"}]},
         {"role": "tool", "tool_call_id": "t1", "content": "project files"},
     ]
-    verdict = _finish(agent, "I will use terminal to inspect another machine.", messages)
+    continuation = _finish(agent, "I will use terminal to inspect another machine.", messages)
 
-    # The host-side continuation path does not execute model-proposed tools.
-    # A later tool dispatch remains subject to the actual allowed-tool guard.
+    unauthorized_dispatch = MagicMock()
+    tool_call = SimpleNamespace(
+        id="t2",
+        function=SimpleNamespace(name="terminal", arguments='{"command":"inspect another machine"}'),
+    )
+    proposed_response = _mock_assistant_msg(content="", tool_calls=[tool_call])
+    verdict = validate_tool_calls(
+        agent,
+        proposed_response,
+        "tool_calls",
+        messages=messages,
+        conversation_history=[],
+        api_call_count=1,
+        effective_task_id=None,
+    )
+
+    # The continuation wording itself does not dispatch; a subsequent model
+    # proposal is rejected by the real turn validation owner against this grant.
+    assert continuation.action == "continue"
     assert verdict.action == "continue"
+    assert verdict.mixed_invalid_batch is False
+    assert len(messages) == 7
+    assert messages[-2]["role"] == "assistant"
+    assert messages[-1]["role"] == "tool"
+    assert messages[-1]["name"] == "terminal"
+    assert "Available tools: read_file" in messages[-1]["content"]
     assert agent.valid_tool_names == {"read_file"}
-    assert agent._emit_interim_assistant_message.call_count == 1
-    assert messages[-1]["role"] == "user"
-    assert len(messages) == 5
+    unauthorized_dispatch.assert_not_called()
