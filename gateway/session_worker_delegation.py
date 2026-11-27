@@ -45,8 +45,8 @@ def _owned(conn, session_id, execution_id, delegation_id):
     return row
 
 
-def _dispatch(db, conn, session_id, payload, *, execution_id, worker_pid, worker_birth):
-    _shape(payload, {'delegation_id', 'task', 'dispatched_at', *_ROUTE})
+def _dispatch(db, conn, session_id, payload, *, execution_id, worker_pid, worker_birth, limits, refused):
+    _shape(payload, {'delegation_id', 'task', 'dispatched_at', *_ROUTE} | ({'slot_key'} if 'slot_key' in payload else set()))
     _text(payload['delegation_id'])
     _number(payload['dispatched_at'])
     if not isinstance(payload['task'], dict) or set(payload['task']) - _TASK_KEYS:
@@ -61,11 +61,22 @@ def _dispatch(db, conn, session_id, payload, *, execution_id, worker_pid, worker
             or payload['origin_ui_session_id'] not in ('', session_id)
             or payload['origin_session_id'] not in ('', session_id)):
         raise RuntimeStoreError('permission_denied')
+    if refused is not None:
+        return {'value': False}
+    if not isinstance(limits, tuple) or len(limits) != 2 or any(type(value) is not int or value < 1 for value in limits):
+        raise RuntimeStoreError('permission_denied')
     old = conn.execute('SELECT 1 FROM async_delegations WHERE delegation_id=?', (payload['delegation_id'],)).fetchone()
     if old is not None:
         _owned(conn, session_id, execution_id, payload['delegation_id'])
         # Exact network retries are resolved by worker_receipts before this handler.
         raise RuntimeStoreError('admission_conflict')
+    slot = payload.get('slot_key') or payload['delegation_id']
+    if not isinstance(slot, str) or not slot or len(slot) > 512:
+        raise RuntimeStoreError('invalid_params')
+    active = conn.execute("SELECT delegation_id,capacity_slot FROM async_delegations WHERE state='running' OR reservation_state='held'").fetchall()
+    slots = {row['capacity_slot'] or row['delegation_id'] for row in active}
+    if slot not in slots and len(slots) >= limits[0]:
+        return {'value': False}
     import psutil
     from gateway.status import get_process_start_time
     try:
@@ -78,12 +89,12 @@ def _dispatch(db, conn, session_id, payload, *, execution_id, worker_pid, worker
     now = time.time()
     conn.execute('''INSERT INTO async_delegations
         (delegation_id,origin_session,origin_ui_session_id,parent_session_id,state,dispatched_at,
-         updated_at,owner_pid,owner_started_at,task_json,origin_session_id,owner_execution_id)
-        VALUES(?,?,?,?,'running',?,?,?,?,?,?,?)''',
+         updated_at,owner_pid,owner_started_at,task_json,origin_session_id,owner_execution_id,capacity_slot,reservation_state)
+        VALUES(?,?,?,?,'running',?,?,?,?,?,?,?,?,?)''',
         (payload['delegation_id'], payload['session_key'], payload['origin_ui_session_id'], session_id,
          payload['dispatched_at'], now, worker_pid, owner_started_at, json.dumps(payload['task']),
-         payload['origin_session_id'], execution_id))
-    return {'value': None}
+         payload['origin_session_id'], execution_id, slot, 'held'))
+    return {'value': True}
 
 
 def _complete(db, conn, session_id, payload, *, execution_id):
@@ -174,7 +185,7 @@ def _unscheduled(db, conn, session_id, payload, *, execution_id):
     return {'value': None}
 
 
-def worker_delegation_handlers(execution_id, worker_pid, worker_birth):
+def worker_delegation_handlers(execution_id, worker_pid, worker_birth, *, limits=None, refused=None):
     """Register these handlers only after gateway worker identity verification."""
     _text(execution_id)
     if type(worker_pid) is not int or worker_pid <= 0:
@@ -183,20 +194,20 @@ def worker_delegation_handlers(execution_id, worker_pid, worker_birth):
     handlers = {name: partial(fn, execution_id=execution_id) for name, fn in {
         'complete': _complete, 'child': _child, 'read': _read, 'claim': _claim,
         'unscheduled': _unscheduled}.items()}
-    handlers['dispatch'] = partial(_dispatch, execution_id=execution_id, worker_pid=worker_pid, worker_birth=worker_birth)
+    handlers['dispatch'] = partial(_dispatch, execution_id=execution_id, worker_pid=worker_pid, worker_birth=worker_birth, limits=limits, refused=refused)
     handlers.update({name: partial(_delivery, execution_id=execution_id, action=name) for name in _DELIVERY_UPDATES})
     return {'delegation.' + name: handler for name, handler in handlers.items()}
 
 
 def persist_worker_delegation(db, *, epoch, execution_id, session_id, generation,
-                              sequence, operation, payload, worker_pid, worker_birth):
+                              sequence, operation, payload, worker_pid, worker_birth, limits=None, refused=None):
     """Closed ledger sibling of mutate_worker_execution, sharing its receipt stream.
 
     Gateway calls this ONLY after its ordinary worker claim verification. The
     verified process identity is deliberately separate from the operation payload.
     """
     from hermes_state_runtime import apply_worker_receipt
-    handlers = worker_delegation_handlers(execution_id, worker_pid, worker_birth)
+    handlers = worker_delegation_handlers(execution_id, worker_pid, worker_birth, limits=limits, refused=refused)
     return apply_worker_receipt(db, epoch=epoch, execution_id=execution_id, session_id=session_id,
                                 generation=generation, sequence=sequence, operation=operation,
                                 payload=payload, handlers=handlers)
@@ -215,10 +226,20 @@ async def worker_delegation_request(connection, ref, params):
     _verify(connection, ref, params, claim)
 
     def persist_and_publish():
+        refused, limits = None, None
+        if params['operation'] == 'delegation.dispatch':
+            try:
+                authority._require_admission_open()
+                from gateway.session_worker_child import delegation_limits
+                if not hasattr(authority, 'sessions') or not hasattr(authority, 'logical_owner'):
+                    raise RuntimeStoreError('admission_policy_unavailable')
+                limits = delegation_limits(authority, params['execution_id'], params['session_id'])
+            except RuntimeStoreError as exc:
+                refused = exc.reason
         result = persist_worker_delegation(authority.db,
             **{key: params[key] for key in ('epoch', 'execution_id', 'session_id', 'generation',
                                            'sequence', 'operation', 'payload')},
-            worker_pid=params['pid'], worker_birth=params['birth'])
+            worker_pid=params['pid'], worker_birth=params['birth'], limits=limits, refused=refused)
         if params['operation'] == 'delegation.complete':
             with authority.db._read_ctx() as conn:
                 row = _owned(conn, ref.session_id, params['execution_id'], params['payload']['event']['delegation_id'])

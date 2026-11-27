@@ -31,7 +31,7 @@ def test_lost_ack_reopens_owner_and_replays_same_ledger_receipt(tmp_path):
     def rpc(method, **params):
         assert method == 'worker.persist'
         pid, birth = params.pop('pid'), params.pop('birth')
-        result = persist_worker_delegation(db, **params, worker_pid=pid, worker_birth=birth)
+        result = persist_worker_delegation(db, **params, worker_pid=pid, worker_birth=birth, limits=(10, 1))
         if lost.pop() if lost else False:
             raise TimeoutError('lost_ack')
         return result
@@ -49,14 +49,14 @@ def test_lost_ack_reopens_owner_and_replays_same_ledger_receipt(tmp_path):
         adopted = adopt_worker_execution(db, epoch=replacement, execution_id='worker', session_id='parent',
                                           generation=0, adoption_secret='private')
         store.adopt(adopted['owner_epoch'])
-        assert store.retry_pending() == [{'value': None}]
+        assert store.retry_pending() == [{'value': True}]
         # Transcript operations and ledger operations cannot consume the same sequence twice.
         mutate_worker_execution(db, epoch=replacement, execution_id='worker', session_id='parent', generation=0,
                                 sequence=2, operation='transcript.append', payload={'messages': [{'role': 'user', 'content': 'one'}]})
         with pytest.raises(RuntimeStoreError, match='admission_conflict'):
             persist_worker_delegation(db, epoch=replacement, execution_id='worker', session_id='parent', generation=0,
                 sequence=2, operation='delegation.read', payload={'delegation_id': 'deleg_owned'},
-                worker_pid=os.getpid(), worker_birth=scope['birth'])
+                worker_pid=os.getpid(), worker_birth=scope['birth'], limits=(10, 1))
         with db._read_ctx() as conn:
             assert conn.execute('SELECT COUNT(*) FROM async_delegations').fetchone()[0] == 1
             assert conn.execute('SELECT COUNT(*) FROM worker_receipts').fetchone()[0] == 2
@@ -85,5 +85,32 @@ def test_receipt_fences_wrong_session_generation_and_owner_epoch(tmp_path):
                 persist_worker_delegation(db, **(scope | override))
         with db._read_ctx() as conn:
             assert conn.execute('SELECT COUNT(*) FROM worker_receipts').fetchone()[0] == 0
+    finally:
+        db.close()
+
+
+def test_dispatch_receipt_acceptance_is_explicit_and_policy_bounded(tmp_path):
+    from gateway.session_worker_delegation import persist_worker_delegation
+    db = SessionDB(tmp_path / 'state.db')
+    try:
+        db.create_session('parent', source='cli')
+        epoch = begin_runtime_epoch(db, instance_id='owner')
+        with closing(sqlite3.connect(tmp_path / 'state.db')) as conn:
+            _initialize_schema(conn)
+        register_worker_execution(db, epoch=epoch, execution_id='worker', session_id='parent',
+                                  generation=0, kind='compute', adoption_secret='private')
+        common = dict(epoch=epoch, execution_id='worker', session_id='parent', generation=0,
+                      operation='delegation.dispatch', worker_pid=os.getpid(),
+                      worker_birth=worker_birth(psutil.Process()), limits=(1, 1))
+        payload = dict(delegation_id='bounded', task={'goal': 'inert'}, dispatched_at=time.time(),
+                       parent_session_id='parent', session_key='', origin_ui_session_id='', origin_session_id='')
+        accepted = persist_worker_delegation(db, **(common | {'sequence': 1, 'payload': payload}))
+        assert accepted == {'value': True}
+        refused = persist_worker_delegation(db, **(common | {'sequence': 2, 'payload': payload | {'delegation_id': 'over-cap'}}))
+        assert refused == {'value': False}
+        with db._read_ctx() as conn:
+            assert [row[0] for row in conn.execute('SELECT delegation_id FROM async_delegations').fetchall()] == ['bounded']
+            assert conn.execute('SELECT COUNT(*) FROM worker_receipts').fetchone()[0] == 2
+        assert persist_worker_delegation(db, **(common | {'sequence': 2, 'payload': payload | {'delegation_id': 'over-cap'}})) == refused
     finally:
         db.close()

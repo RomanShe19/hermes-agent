@@ -205,7 +205,10 @@ def _transaction():
 def _reserve_dispatch(record: dict[str, Any], capacity: int) -> bool:
     """Persist the unit and atomically enforce profile-wide slot capacity."""
     if remote := worker_ledger():
-        return bool(remote.dispatch(record))
+        result = remote.dispatch(record)
+        if type(result) is not bool:
+            raise RuntimeError("Worker delegation admission returned an invalid receipt")
+        return result
     now = time.time()
     try:
         from gateway.status import get_process_start_time

@@ -23,6 +23,8 @@ from tools.async_delegation import _initialize_schema
 
 def test_bridge_publishes_committed_completion_and_rejects_another_principal(tmp_path, monkeypatch):
     from gateway.session_worker_delegation import worker_delegation_request
+    import gateway.session_worker_child as worker_child
+    monkeypatch.setattr(worker_child, 'delegation_limits', lambda *args: (10, 1))
     from tools.process_registry import process_registry
     target = queue.Queue()
     monkeypatch.setattr(process_registry, 'completion_queue', target)
@@ -34,7 +36,7 @@ def test_bridge_publishes_committed_completion_and_rejects_another_principal(tmp
         epoch = begin_runtime_epoch(db, instance_id='owner')
         with closing(sqlite3.connect(tmp_path / 'state.db')) as conn:
             _initialize_schema(conn)
-        authority = SimpleNamespace(db=db, epoch=epoch, profile_id='profile', _require_admission_open=lambda: None)
+        authority = SimpleNamespace(db=db, epoch=epoch, profile_id='profile', _require_admission_open=lambda: None, sessions={}, logical_owner=lambda session_id: session_id)
         actor = SimpleNamespace(profile_id='profile', subject='alice', capabilities={'worker:adopt'})
         connection = SimpleNamespace(authority=authority, actor=actor)
         ref = SessionRef('profile', 'parent')

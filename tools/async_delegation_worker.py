@@ -49,7 +49,7 @@ class WorkerDelegationLedger:
         # Reached from a tool callback, on Relay's loop (#139029).
         return call_off_event_loop(self.store._apply, 'delegation.dispatch', {
             key: record.get(key, '') for key in ('delegation_id', 'parent_session_id', 'session_key',
-                'origin_ui_session_id', 'origin_session_id', 'dispatched_at')} | {'task': {
+                'origin_ui_session_id', 'origin_session_id', 'dispatched_at', 'slot_key')} | {'task': {
             key: record[key] for key in ('goal', 'goals', 'context', 'toolsets', 'role', 'model', 'is_batch', 'task_indexes')
             if key in record}})['value']
 

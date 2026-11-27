@@ -17,7 +17,7 @@ def test_worker_dispatch_is_bound_to_execution_and_cannot_replace_foreign_rows(t
     db = SessionDB(tmp_path / 'state.db')
     db.create_session('parent', source='cli')
     db.create_session('other', source='cli')
-    handlers = worker_delegation_handlers('worker-a', os.getpid(), worker_birth(psutil.Process()))
+    handlers = worker_delegation_handlers('worker-a', os.getpid(), worker_birth(psutil.Process()), limits=(10, 1))
     payload = {'delegation_id': 'deleg_owned', 'task': {'goal': 'inert'}, 'dispatched_at': time.time(),
                'parent_session_id': 'parent', 'session_key': '', 'origin_ui_session_id': '', 'origin_session_id': ''}
     def apply(name, payload, sid='parent', table=handlers):
@@ -28,7 +28,7 @@ def test_worker_dispatch_is_bound_to_execution_and_cannot_replace_foreign_rows(t
         with closing(sqlite3.connect(tmp_path / 'state.db')) as conn:
             ledger._initialize_schema(conn)
         apply('delegation.dispatch', payload)
-        foreign = worker_delegation_handlers('worker-b', os.getpid(), worker_birth(psutil.Process()))
+        foreign = worker_delegation_handlers('worker-b', os.getpid(), worker_birth(psutil.Process()), limits=(10, 1))
         for sid, table in [('other', handlers), ('parent', foreign)]:
             with pytest.raises(RuntimeStoreError, match='permission_denied'):
                 apply('delegation.read', {'delegation_id': 'deleg_owned'}, sid, table)
@@ -48,7 +48,7 @@ def test_worker_completion_claims_refund_and_preserve_terminal_result(tmp_path):
     from gateway.session_worker_delegation import worker_delegation_handlers
     db = SessionDB(tmp_path / 'state.db')
     db.create_session('parent', source='cli')
-    handlers = worker_delegation_handlers('worker-a', os.getpid(), worker_birth(psutil.Process()))
+    handlers = worker_delegation_handlers('worker-a', os.getpid(), worker_birth(psutil.Process()), limits=(10, 1))
     def apply(name, **payload):
         return db._execute_write(lambda conn: handlers['delegation.' + name](db, conn, 'parent', payload))
     try:
