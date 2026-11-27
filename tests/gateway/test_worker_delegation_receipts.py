@@ -89,6 +89,46 @@ def test_receipt_fences_wrong_session_generation_and_owner_epoch(tmp_path):
         db.close()
 
 
+def test_dispatch_slot_grouping_is_limited_to_verified_execution(tmp_path):
+    from gateway.session_worker_delegation import persist_worker_delegation
+
+    db = SessionDB(tmp_path / 'state.db')
+    try:
+        db.create_session('parent', source='cli')
+        db.create_session('other-parent', source='cli')
+        epoch = begin_runtime_epoch(db, instance_id='owner')
+        with closing(sqlite3.connect(tmp_path / 'state.db')) as conn:
+            _initialize_schema(conn)
+        for execution, sid in (('worker-a', 'parent'), ('worker-b', 'other-parent')):
+            register_worker_execution(db, epoch=epoch, execution_id=execution, session_id=sid,
+                                      generation=0, kind='compute', adoption_secret='private-' + execution)
+        common = dict(epoch=epoch, session_id='parent', generation=0, operation='delegation.dispatch',
+                      worker_pid=os.getpid(), worker_birth=worker_birth(psutil.Process()), limits=(1, 1))
+        payload = dict(delegation_id='owner-a', task={'goal': 'inert'}, dispatched_at=time.time(),
+                       parent_session_id='parent', session_key='', origin_ui_session_id='',
+                       origin_session_id='', slot_key='shared-call')
+        assert persist_worker_delegation(db, **(common | {'execution_id': 'worker-a', 'sequence': 1,
+            'payload': payload})) == {'value': True}
+        assert persist_worker_delegation(db, **(common | {'execution_id': 'worker-a', 'sequence': 2,
+            'payload': payload | {'delegation_id': 'owner-a-unit-2'}})) == {'value': True}
+        foreign_payload = payload | {'delegation_id': 'owner-b', 'parent_session_id': 'other-parent',
+            'task': {'goal': 'foreign'}}
+        foreign_payload.update(session_key='', origin_ui_session_id='', origin_session_id='')
+        foreign = persist_worker_delegation(db, **(common | {'execution_id': 'worker-b',
+            'session_id': 'other-parent', 'sequence': 1, 'payload': foreign_payload}))
+        assert foreign == {'value': False}
+        with db._read_ctx() as conn:
+            rows = conn.execute('''SELECT delegation_id,owner_execution_id,capacity_slot
+                FROM async_delegations ORDER BY delegation_id''').fetchall()
+            assert [(row['delegation_id'], row['owner_execution_id'], row['capacity_slot']) for row in rows] == [
+                ('owner-a', 'worker-a', 'shared-call'), ('owner-a-unit-2', 'worker-a', 'shared-call')]
+            assert conn.execute('SELECT COUNT(*) FROM worker_receipts').fetchone()[0] == 3
+        assert persist_worker_delegation(db, **(common | {'execution_id': 'worker-b',
+            'session_id': 'other-parent', 'sequence': 1, 'payload': foreign_payload})) == foreign
+    finally:
+        db.close()
+
+
 def test_dispatch_receipt_acceptance_is_explicit_and_policy_bounded(tmp_path):
     from gateway.session_worker_delegation import persist_worker_delegation
     db = SessionDB(tmp_path / 'state.db')

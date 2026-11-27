@@ -1,7 +1,11 @@
 """Closed ledger authority and token-guarded retry contracts."""
 import json
 import os
+import subprocess
+import sys
+from concurrent.futures import ThreadPoolExecutor
 import time
+from types import SimpleNamespace
 
 import pytest
 import psutil
@@ -10,6 +14,97 @@ from hermes_cli.process_identity import worker_birth
 from hermes_state import SessionDB
 from hermes_state_runtime import RuntimeStoreError
 from tools import async_delegation as ledger
+
+
+def test_real_dispatch_uses_owner_receipt_before_scheduling(tmp_path, monkeypatch):
+    import sqlite3
+    import threading
+    from contextlib import closing
+
+    from agent import runtime_session_store
+    from agent.runtime_session_store import RuntimeSessionStore
+    from gateway.session_contract import SessionRef
+    from gateway.session_worker import _claim
+    from gateway.session_worker_delegation import worker_delegation_request
+    from hermes_state_runtime import begin_runtime_epoch, register_worker_execution
+
+    db = SessionDB(tmp_path / 'state.db')
+    home = tmp_path / 'profile'
+    home.mkdir()
+    entered, release = threading.Event(), threading.Event()
+    original_records = ledger._records
+
+    process = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'],
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    epoch = begin_runtime_epoch(db, instance_id='dispatch-proof')
+    db.create_session('parent', source='cli')
+    with closing(sqlite3.connect(tmp_path / 'state.db')) as conn:
+        ledger._initialize_schema(conn)
+    authority = SimpleNamespace(db=db, epoch=epoch, profile_id='profile',
+        _require_admission_open=lambda: None, sessions={'parent': object()},
+        logical_owner=lambda session_id: session_id)
+    actor = SimpleNamespace(profile_id='profile', subject='alice', capabilities={'worker:adopt'})
+    connection = SimpleNamespace(authority=authority, actor=actor)
+    ref = SessionRef('profile', 'parent')
+    scope = dict(profile_id='profile', session_id='parent', execution_id='worker-proof', generation=0,
+                 pid=process.pid, birth=worker_birth(psutil.Process(process.pid)), secret='private-proof-secret')
+    claim = _claim(connection, ref, scope)
+    register_worker_execution(db, epoch=epoch, execution_id='worker-proof', session_id='parent',
+        generation=0, kind='compute', adoption_secret=claim)
+    limits = [1, 1]
+    import gateway.session_worker_child as worker_child
+    monkeypatch.setattr(worker_child, 'delegation_limits', lambda *args: tuple(limits))
+
+    def transport(method, **params):
+        assert method == 'worker.persist'
+        return asyncio.run(worker_delegation_request(connection, ref,
+            params | {'epoch': epoch, 'pid': scope['pid'], 'birth': scope['birth']}))
+
+    import asyncio
+    from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+    from tools import async_delegation_worker as worker_adapter
+    token = set_hermes_home_override(home)
+    try:
+        store = RuntimeSessionStore(transport, scope, tmp_path / 'outbox')
+        monkeypatch.setattr(runtime_session_store, '_worker_process', True)
+        monkeypatch.setattr(worker_adapter, 'is_worker_process', lambda: True)
+        monkeypatch.setattr(worker_adapter, '_store', store)
+        monkeypatch.setattr(worker_adapter, '_lock', __import__('threading').Lock())
+        from tools.async_delegation_worker import WorkerDelegationLedger
+        monkeypatch.setattr(ledger, 'worker_ledger', lambda: WorkerDelegationLedger(store))
+        ledger._records = {}
+        monkeypatch.setattr(ledger, '_get_executor', lambda count: ThreadPoolExecutor(max_workers=count))
+        first = ledger.dispatch_async_delegation(goal='inert', context=None, toolsets=None, role='leaf',
+            model=None, session_key='', parent_session_id='parent', runner=lambda: (entered.set(), release.wait(), {'status': 'completed'})[-1],
+            max_async_children=2)
+        assert first['status'] == 'dispatched'
+        assert entered.wait(5)
+        second = ledger.dispatch_async_delegation(goal='refused', context=None, toolsets=None, role='leaf',
+            model=None, session_key='', parent_session_id='parent', runner=lambda: pytest.fail('refused runner scheduled'),
+            max_async_children=2)
+        assert second['status'] == 'rejected'
+        assert entered.is_set()
+        with db._read_ctx() as conn:
+            rows = conn.execute('SELECT delegation_id FROM async_delegations').fetchall()
+            assert len(rows) == 1 and rows[0]['delegation_id'] == first['delegation_id']
+            assert conn.execute('SELECT COUNT(*) FROM worker_receipts').fetchone()[0] == 2
+        assert store.retry_pending() == []
+        assert store._apply('delegation.dispatch', {
+            'delegation_id': 'retry-new-id', 'task': {'goal': 'retry'},
+            'dispatched_at': time.time(), 'parent_session_id': 'parent', 'session_key': '',
+            'origin_ui_session_id': '', 'origin_session_id': ''})['value'] is False
+        with db._read_ctx() as conn:
+            assert conn.execute('SELECT COUNT(*) FROM async_delegations').fetchone()[0] == 1
+            assert conn.execute('SELECT COUNT(*) FROM worker_receipts').fetchone()[0] == 3
+    finally:
+        release.set()
+        reset_hermes_home_override(token)
+        ledger._records = original_records
+        if 'store' in locals():
+            store.close()
+        process.terminate()
+        process.wait(timeout=5)
+        db.close()
 
 
 def test_worker_dispatch_is_bound_to_execution_and_cannot_replace_foreign_rows(tmp_path):

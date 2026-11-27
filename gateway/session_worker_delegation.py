@@ -73,8 +73,12 @@ def _dispatch(db, conn, session_id, payload, *, execution_id, worker_pid, worker
     slot = payload.get('slot_key') or payload['delegation_id']
     if not isinstance(slot, str) or not slot or len(slot) > 512:
         raise RuntimeStoreError('invalid_params')
-    active = conn.execute("SELECT delegation_id,capacity_slot FROM async_delegations WHERE state='running' OR reservation_state='held'").fetchall()
+    active = conn.execute("SELECT delegation_id,capacity_slot,parent_session_id,owner_execution_id,owner_pid,owner_started_at FROM async_delegations WHERE state='running' OR reservation_state='held'").fetchall()
     slots = {row['capacity_slot'] or row['delegation_id'] for row in active}
+    slot_rows = [row for row in active if (row['capacity_slot'] or row['delegation_id']) == slot]
+    if slot_rows and any((row['parent_session_id'], row['owner_execution_id'], row['owner_pid'])
+                         != (session_id, execution_id, worker_pid) for row in slot_rows):
+        return {'value': False}
     if slot not in slots and len(slots) >= limits[0]:
         return {'value': False}
     import psutil
