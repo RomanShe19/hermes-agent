@@ -73,16 +73,27 @@ def _dispatch(db, conn, session_id, payload, *, execution_id, worker_pid, worker
     slot = payload.get('slot_key') or payload['delegation_id']
     if not isinstance(slot, str) or not slot or len(slot) > 512:
         raise RuntimeStoreError('invalid_params')
-    active = conn.execute("SELECT delegation_id,capacity_slot,parent_session_id,owner_execution_id,owner_pid,owner_started_at FROM async_delegations WHERE state='running' OR reservation_state='held'").fetchall()
+    import psutil
+    from gateway.status import get_process_start_time
+    active = conn.execute("SELECT delegation_id,capacity_slot,parent_session_id,owner_execution_id,owner_pid,owner_started_at,state FROM async_delegations WHERE state='running' OR reservation_state='held'").fetchall()
+    from tools.async_delegation import _owner_liveness
+    alive = _owner_liveness()
+    if alive is None:
+        raise RuntimeStoreError('owner_liveness_unavailable')
+    stale = [row for row in active if not alive(row['owner_pid'], row['owner_started_at'])]
+    now = time.time()
+    for row in stale:
+        conn.execute("UPDATE async_delegations SET state=CASE WHEN state='running' THEN 'unknown' ELSE state END, reservation_state='released', completed_at=CASE WHEN state='running' THEN COALESCE(completed_at, ?) ELSE completed_at END, updated_at=? WHERE delegation_id=? AND (state='running' OR reservation_state='held')",
+                     (now, now, row['delegation_id']))
+    stale_ids = {row['delegation_id'] for row in stale}
+    active = [row for row in active if row['delegation_id'] not in stale_ids]
     slots = {row['capacity_slot'] or row['delegation_id'] for row in active}
     slot_rows = [row for row in active if (row['capacity_slot'] or row['delegation_id']) == slot]
-    if slot_rows and any((row['parent_session_id'], row['owner_execution_id'], row['owner_pid'])
-                         != (session_id, execution_id, worker_pid) for row in slot_rows):
+    if slot_rows and any((row['parent_session_id'], row['owner_execution_id'], row['owner_pid'], row['owner_started_at'])
+                         != (session_id, execution_id, worker_pid, get_process_start_time(worker_pid)) for row in slot_rows):
         return {'value': False}
     if slot not in slots and len(slots) >= limits[0]:
         return {'value': False}
-    import psutil
-    from gateway.status import get_process_start_time
     try:
         from hermes_cli import process_identity
         if process_identity.worker_birth(psutil.Process(worker_pid)) != worker_birth:

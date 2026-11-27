@@ -154,3 +154,62 @@ def test_dispatch_receipt_acceptance_is_explicit_and_policy_bounded(tmp_path):
         assert persist_worker_delegation(db, **(common | {'sequence': 2, 'payload': payload | {'delegation_id': 'over-cap'}})) == refused
     finally:
         db.close()
+
+
+def test_remote_dispatch_recovers_verified_dead_owner_but_preserves_terminal_result(tmp_path):
+    import subprocess
+    import sys
+    from gateway.session_worker_delegation import persist_worker_delegation
+
+    path = tmp_path / 'state.db'
+    db = SessionDB(path)
+    try:
+        db.create_session('parent', source='cli')
+        db.create_session('successor', source='cli')
+        epoch = begin_runtime_epoch(db, instance_id='owner')
+        with closing(sqlite3.connect(path)) as conn:
+            _initialize_schema(conn)
+        for execution, session in (('holder', 'parent'), ('successor', 'successor')):
+            register_worker_execution(db, epoch=epoch, execution_id=execution, session_id=session,
+                                      generation=0, kind='compute', adoption_secret='private-' + execution)
+        holder = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])
+        assert holder.pid
+        try:
+            holder_birth = worker_birth(psutil.Process(holder.pid))
+            common = dict(epoch=epoch, generation=0, operation='delegation.dispatch', limits=(1, 1))
+            def dispatch(execution, session, sequence, delegation_id, pid, birth):
+                payload = {'delegation_id': delegation_id, 'task': {'goal': 'inert'},
+                    'dispatched_at': time.time(), 'parent_session_id': session, 'session_key': '',
+                    'origin_ui_session_id': '', 'origin_session_id': ''}
+                return persist_worker_delegation(db, **(common | {'execution_id': execution,
+                    'session_id': session, 'sequence': sequence, 'worker_pid': pid,
+                    'worker_birth': birth, 'payload': payload}))
+            assert dispatch('holder', 'parent', 1, 'dead-owner', holder.pid, holder_birth) == {'value': True}
+            with closing(sqlite3.connect(path)) as conn:
+                conn.execute("UPDATE async_delegations SET dispatched_at=0,updated_at=0 WHERE delegation_id='dead-owner'")
+            assert dispatch('successor', 'successor', 1, 'blocked-live', os.getpid(), worker_birth(psutil.Process())) == {'value': False}
+            event = {'type': 'async_delegation', 'delegation_id': 'dead-owner', 'status': 'completed',
+                'completed_at': time.time(), 'parent_session_id': 'parent', 'session_key': '',
+                'origin_ui_session_id': '', 'origin_session_id': '', 'summary': 'preserved'}
+            assert persist_worker_delegation(db, epoch=epoch, execution_id='holder', session_id='parent',
+                generation=0, sequence=2, operation='delegation.complete',
+                payload={'event': event, 'result': {'summary': 'preserved'}}, worker_pid=holder.pid,
+                worker_birth=holder_birth, limits=(1, 1)) == {'value': None}
+            holder.kill()
+            holder.wait(timeout=10)
+            assert holder.poll() is not None
+            assert dispatch('successor', 'successor', 2, 'after-death', os.getpid(), worker_birth(psutil.Process())) == {'value': True}
+            with db._read_ctx() as conn:
+                rows = {r['delegation_id']: r for r in conn.execute(
+                    'SELECT delegation_id,state,reservation_state,event_json FROM async_delegations')}
+                assert rows['dead-owner']['state'] == 'completed'
+                assert rows['dead-owner']['reservation_state'] == 'released'
+                assert 'preserved' in rows['dead-owner']['event_json']
+                assert rows['after-death']['reservation_state'] == 'held'
+                assert conn.execute('SELECT COUNT(*) FROM worker_receipts').fetchone()[0] == 4
+        finally:
+            if holder.poll() is None:
+                holder.kill()
+                holder.wait(timeout=10)
+    finally:
+        db.close()
