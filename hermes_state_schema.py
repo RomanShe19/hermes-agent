@@ -1428,9 +1428,12 @@ def reconcile_state_schema(conn: sqlite3.Connection) -> None:
     helper instead replays the canonical DDL (every statement is
     IF NOT EXISTS/idempotent) through :func:`apply_declared_schema`.
     """
+    had_reservation_state = "reservation_state" in {row[1] for row in conn.execute("PRAGMA table_info(async_delegations)")}
     apply_declared_schema(conn.cursor())
     from hermes_cli.sqlite_util import add_column_if_missing
     add_column_if_missing(conn, "async_delegations", "capacity_slot", "capacity_slot TEXT NOT NULL DEFAULT ''")
     add_column_if_missing(conn, "async_delegations", "reservation_state", "reservation_state TEXT NOT NULL DEFAULT 'held'")
+    if not had_reservation_state:
+        conn.execute("UPDATE async_delegations SET reservation_state='released' WHERE state!='running'")
     if conn.in_transaction:
         conn.commit()

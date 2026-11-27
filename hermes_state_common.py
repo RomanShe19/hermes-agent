@@ -752,9 +752,9 @@ CREATE TABLE IF NOT EXISTS async_delegations (
     -- async_delegations shapes depending on whether the delegation tool had
     -- ever run, breaking rebuild/replay pipelines that reconstruct state.db
     -- from the canonical schema (#94691).
-    origin_session_id TEXT NOT NULL DEFAULT ''
-    ,capacity_slot TEXT NOT NULL DEFAULT ''
-    ,reservation_state TEXT NOT NULL DEFAULT 'held'
+    origin_session_id TEXT NOT NULL DEFAULT '',
+    capacity_slot TEXT NOT NULL DEFAULT '',
+    reservation_state TEXT NOT NULL DEFAULT 'held'
 );
 
 -- Durable subagent records (tools/delegate_tool_resumable.py): what delegate_task(action='continue') rebuilds a

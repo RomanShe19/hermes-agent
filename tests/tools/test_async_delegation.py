@@ -67,6 +67,51 @@ def _drain_for(delegation_id, timeout=5.0):
     return None
 
 
+def test_failed_runner_keeps_durable_failure_after_capacity_release(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+
+    def runner():
+        raise RuntimeError("runner failed")
+
+    result = ad.dispatch_async_delegation(
+        goal="fail", context=None, toolsets=None, role="leaf", model="m",
+        session_key="", runner=runner, max_async_children=1,
+    )
+    assert result["status"] == "dispatched"
+    event = _drain_for(result["delegation_id"])
+    assert event["status"] == "error"
+    with ad._transaction() as conn:
+        row = conn.execute("SELECT state,reservation_state FROM async_delegations WHERE delegation_id=?", (result["delegation_id"],)).fetchone()
+    assert row == ("error", "released")
+
+
+def test_legacy_terminal_rows_are_released_without_losing_history(tmp_path):
+    path = tmp_path / "state.db"
+    conn = sqlite3.connect(path)
+    conn.execute("""CREATE TABLE async_delegations (
+        delegation_id TEXT PRIMARY KEY, origin_session TEXT NOT NULL, origin_ui_session_id TEXT NOT NULL DEFAULT '',
+        parent_session_id TEXT, state TEXT NOT NULL, dispatched_at REAL NOT NULL, completed_at REAL,
+        updated_at REAL NOT NULL, event_json TEXT, result_json TEXT, delivery_state TEXT NOT NULL DEFAULT 'pending',
+        delivery_attempts INTEGER NOT NULL DEFAULT 0, delivered_at REAL, owner_pid INTEGER, owner_started_at INTEGER,
+        task_json TEXT, owner_execution_id TEXT, delivery_claim TEXT, delivery_claimed_at REAL,
+        origin_session_id TEXT NOT NULL DEFAULT '', capacity_slot TEXT NOT NULL DEFAULT '')""")
+    conn.executemany("INSERT INTO async_delegations(delegation_id,origin_session,state,dispatched_at,completed_at,updated_at,owner_pid,result_json,event_json) VALUES(?,?,?,?,?,?,?,?,?)", [
+        ("done", "", "completed", 1, 2, 2, os.getpid(), '{"saved":1}', '{"event":1}'),
+        ("running", "", "running", 1, None, 1, os.getpid(), None, None),
+    ])
+    conn.commit()
+    ad._initialize_schema(conn)
+    rows = {row[0]: row[1:] for row in conn.execute("SELECT delegation_id,state,reservation_state,completed_at,result_json,event_json FROM async_delegations")}
+    assert rows["done"] == ("completed", "released", 2.0, '{"saved":1}', '{"event":1}')
+    assert rows["running"][:2] == ("running", "held")
+    conn.close()
+    conn = sqlite3.connect(path)
+    ad._initialize_schema(conn)
+    assert conn.execute("SELECT reservation_state FROM async_delegations WHERE delegation_id='done'").fetchone()[0] == "released"
+    assert conn.execute("SELECT reservation_state FROM async_delegations WHERE delegation_id='running'").fetchone()[0] == "held"
+    conn.close()
+
+
 def test_schema_init_preserves_shared_state_db_journal_mode(tmp_path):
     """The delegation ledger is a guest in state.db, not its mode owner."""
     conn = sqlite3.connect(tmp_path / "state.db")

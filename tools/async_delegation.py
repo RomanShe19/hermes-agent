@@ -231,7 +231,7 @@ def _reserve_dispatch(record: dict[str, Any], capacity: int) -> bool:
             else:
                 slots.add(slot or rid)
         if stale:
-            conn.executemany("UPDATE async_delegations SET state='unknown', reservation_state='released', completed_at=?, updated_at=? WHERE delegation_id=?", [(now, now, rid) for rid in stale])
+            conn.executemany("UPDATE async_delegations SET state=CASE WHEN state='running' THEN 'unknown' ELSE state END, reservation_state='released', completed_at=CASE WHEN state='running' THEN COALESCE(completed_at, ?) ELSE completed_at END, updated_at=? WHERE delegation_id=?", [(now, now, rid) for rid in stale])
         slot = record.get("slot_key") or record["delegation_id"]
         if slot not in slots and len(slots) >= capacity:
             return False
@@ -1259,7 +1259,7 @@ def _settle_capacity(delegation_id: str, status: str = "completed") -> None:
         if not worker_ledger():
             now = time.time()
             with _DB_LOCK, _transaction() as conn:
-                conn.execute("UPDATE async_delegations SET state=?, reservation_state='released', completed_at=COALESCE(completed_at, ?), updated_at=? WHERE delegation_id=?", (status, now, now, delegation_id))
+                conn.execute("UPDATE async_delegations SET reservation_state='released', completed_at=COALESCE(completed_at, ?), updated_at=? WHERE delegation_id=?", (now, now, delegation_id))
     except Exception:
         logger.warning("Async delegation %s: could not settle capacity reservation", delegation_id, exc_info=True)
 
