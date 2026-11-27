@@ -1429,5 +1429,7 @@ def reconcile_state_schema(conn: sqlite3.Connection) -> None:
     IF NOT EXISTS/idempotent) through :func:`apply_declared_schema`.
     """
     apply_declared_schema(conn.cursor())
+    from hermes_cli.sqlite_util import add_column_if_missing
+    add_column_if_missing(conn, "async_delegations", "capacity_slot", "capacity_slot TEXT NOT NULL DEFAULT ''")
     if conn.in_transaction:
         conn.commit()

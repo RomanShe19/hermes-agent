@@ -202,6 +202,52 @@ def _transaction():
     return transaction(_connect())
 
 
+def _reserve_dispatch(record: dict[str, Any], capacity: int) -> bool:
+    """Persist the unit and atomically enforce profile-wide slot capacity."""
+    if remote := worker_ledger():
+        return bool(remote.dispatch(record))
+    now = time.time()
+    try:
+        from gateway.status import get_process_start_time
+        started = get_process_start_time(os.getpid())
+    except Exception:
+        started = None
+    task_payload = {key: record.get(key) for key in ("goal", "goals", "context", "toolsets", "role", "model", "is_batch", "task_indexes", "task_transcripts", *_ROUTING_KEYS) if key in record}
+    try:
+        task_payload["owner_cwd"] = os.getcwd()
+    except OSError:
+        pass
+    with _DB_LOCK, _transaction_immediate() as conn:
+        rows = conn.execute("SELECT delegation_id, capacity_slot, owner_pid, owner_started_at FROM async_delegations WHERE state='running'").fetchall()
+        alive = _owner_liveness()
+        slots = set()
+        stale = []
+        for rid, slot, pid, birth in rows:
+            if alive is None:
+                raise RuntimeError("Cannot verify async delegation owner liveness; refusing capacity admission")
+            if not alive(pid, birth):
+                stale.append(rid)
+            else:
+                slots.add(slot or rid)
+        if stale:
+            conn.executemany("UPDATE async_delegations SET state='unknown', completed_at=?, updated_at=? WHERE delegation_id=? AND state='running'", [(now, now, rid) for rid in stale])
+        slot = record.get("slot_key") or record["delegation_id"]
+        if slot not in slots and len(slots) >= capacity:
+            return False
+        conn.execute("""INSERT OR REPLACE INTO async_delegations
+            (delegation_id, origin_session, origin_ui_session_id, parent_session_id, state, dispatched_at, updated_at,
+             delivery_state, delivery_attempts, owner_pid, owner_started_at, task_json, origin_session_id, capacity_slot)
+            VALUES (?, ?, ?, ?, 'running', ?, ?, 'pending', 0, ?, ?, ?, ?, ?)""",
+            (record['delegation_id'], record.get('session_key',''), record.get('origin_ui_session_id',''), record.get('parent_session_id'), record['dispatched_at'], now, os.getpid(), started, json.dumps(task_payload), record.get('origin_session_id',''), slot))
+    _prune_durable_records()
+    return True
+
+
+def _transaction_immediate():
+    from hermes_cli.sqlite_util import transaction
+    return transaction(_connect(), immediate=True)
+
+
 def _capture_routing_origin() -> dict[str, Any]:
     """Snapshot scope_id/user_id/user_name on the PARENT thread (the daemon worker
     has no contextvars) so a restart-replayed completion can rebuild a SessionSource.
@@ -1020,7 +1066,16 @@ def _dispatch_admitted(
             return {"status": "rejected", "error": capacity_error}
         _records[delegation_id] = record
         live_units = sum(1 for r in _records.values() if r.get("status") in _LIVE_STATES)
-    _persist_dispatch(record)
+    try:
+        admitted = _reserve_dispatch(record, max_async_children)
+    except Exception:
+        with _records_lock:
+            _records.pop(delegation_id, None)
+        raise
+    if not admitted:
+        with _records_lock:
+            _records.pop(delegation_id, None)
+        return {"status": "rejected", "error": capacity_error}
     # Units of one call share a slot, so live units can exceed slots: size the pool by units or a
     # unit queues behind a full pool and the stale monitor kills it before its child ever starts.
     executor = _get_executor(max(max_async_children, live_units))
@@ -1059,6 +1114,7 @@ def _dispatch_admitted(
                 lease.release()
                 if completed.cancelled():
                     _finalize(delegation_id, crash_result("Worker cancelled before start", 0), "interrupted")
+                _settle_capacity(delegation_id)
             finally:
                 retirement.release()
 
@@ -1185,6 +1241,19 @@ def _finalize(delegation_id: str, result: Any, status: str) -> None:
             _records[delegation_id].pop("_context", None)
             _records[delegation_id].pop("_finished_children", None)
         _prune_completed_locked()
+    if not snapshot.get("_stall_stopped"):
+        _settle_capacity(delegation_id, status)
+
+
+def _settle_capacity(delegation_id: str, status: str = "completed") -> None:
+    """Release a local-ledger slot only once its executor future has actually exited."""
+    try:
+        if not worker_ledger():
+            now = time.time()
+            with _DB_LOCK, _transaction() as conn:
+                conn.execute("UPDATE async_delegations SET state=?, completed_at=?, updated_at=? WHERE delegation_id=? AND state='running'", (status, now, now, delegation_id))
+    except Exception:
+        logger.warning("Async delegation %s: could not settle capacity reservation", delegation_id, exc_info=True)
 
 
 def completion_event(record: dict[str, Any], result: dict[str, Any], status: str) -> tuple[dict, dict, bool]:

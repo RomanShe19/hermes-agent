@@ -221,6 +221,42 @@ def test_dispatch_rejected_at_capacity():
     ev.set()
 
 
+def test_cross_process_profile_admission_honors_shared_capacity(tmp_path):
+    """Two independent processes reserve one slot in the canonical profile ledger."""
+    import signal
+
+    repo = os.path.dirname(os.path.dirname(os.path.dirname(__file__)))
+    home = tmp_path / "shared-home"
+    home.mkdir()
+    env = {**os.environ, "HERMES_HOME": str(home), "PYTHONPATH": repo}
+    producer = r'''
+import os, signal, threading
+from tools import async_delegation as ad
+gate = threading.Event()
+def runner():
+    gate.wait()
+    return {"status": "completed", "summary": "done"}
+r = ad.dispatch_async_delegation(goal="one", context=None, toolsets=None, role="leaf", model="m", session_key="s", runner=runner, max_async_children=1)
+print(r["status"], flush=True)
+if r["status"] == "dispatched":
+    signal.signal(signal.SIGUSR1, lambda *_: gate.set())
+    gate.wait(timeout=15)
+'''
+    first = subprocess.Popen([sys.executable, "-c", producer], cwd=repo, env=env,
+                             text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    try:
+        assert first.stdout.readline().strip() == "dispatched"
+        second = subprocess.run([sys.executable, "-c", r'''
+from tools import async_delegation as ad
+r = ad.dispatch_async_delegation(goal="two", context=None, toolsets=None, role="leaf", model="m", session_key="s", runner=lambda: {"status": "completed"}, max_async_children=1)
+print(r["status"], r.get("error", ""))
+'''], cwd=repo, env=env, text=True, capture_output=True, timeout=30, check=True)
+        assert second.stdout.strip().startswith("rejected "), second.stdout + second.stderr
+    finally:
+        first.send_signal(signal.SIGUSR1)
+        first.wait(timeout=15)
+
+
 def test_interrupt_all_signals_running_children():
     ev = threading.Event()
     interrupted = {"count": 0}
