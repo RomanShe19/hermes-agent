@@ -14,6 +14,7 @@ import threading
 import time
 
 import pytest
+from tests.waiting import wait_until
 
 from tools import async_delegation as ad
 from tools.process_registry import process_registry
@@ -684,6 +685,76 @@ def test_delegate_task_background_uses_live_tui_agent_session_id(monkeypatch):
     assert evt["type"] == "async_delegation"
     assert evt["session_key"] == "post-compress-tip"
     assert evt["origin_ui_session_id"] == "origin-tab"
+
+
+def test_separate_processes_share_capacity_for_one_profile(tmp_path):
+    """Two independent dispatchers sharing one canonical profile must honor cap=1."""
+    repo = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    home = tmp_path / "shared-profile"
+    home.mkdir()
+    rendezvous = tmp_path / "rendezvous"
+    rendezvous.mkdir()
+    env = {
+        **os.environ,
+        "HERMES_HOME": str(home),
+        "PYTHONPATH": repo,
+        "E06_RENDEZVOUS": str(rendezvous),
+    }
+    producer = r'''import json, os, threading
+from pathlib import Path
+from tools import async_delegation as ad
+from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+home = os.environ["HERMES_HOME"]
+Path(os.environ["E06_RENDEZVOUS"], str(os.getpid()) + ".ready").touch()
+release = threading.Event()
+import signal
+signal.signal(signal.SIGUSR1, lambda *_: release.set())
+while not Path(os.environ["E06_RENDEZVOUS"], "go").exists():
+    threading.Event().wait(0.01)
+def dispatch():
+    return ad.dispatch_async_delegation(
+        goal="capacity contender", context=None, toolsets=None, role="leaf", model="m",
+        session_key="", max_async_children=1,
+        runner=lambda: (release.wait(timeout=30), {"status": "completed", "summary": "held"})[1],
+    )
+token = set_hermes_home_override(home)
+try:
+    result = dispatch()
+    Path(os.environ["E06_RENDEZVOUS"], str(os.getpid()) + ".outcome").write_text(json.dumps(result))
+    Path(os.environ["E06_RENDEZVOUS"], str(os.getpid()) + ".done").touch()
+    release.wait(timeout=30)
+finally:
+    reset_hermes_home_override(token)
+'''
+    processes = [
+        subprocess.Popen([sys.executable, "-c", producer], cwd=repo, env=env,
+                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        for _ in range(2)
+    ]
+    try:
+        wait_until(
+            lambda: all((rendezvous / f"{proc.pid}.ready").exists() for proc in processes),
+            timeout=30, what="both dispatch processes reach the barrier",
+        )
+        (rendezvous / "go").touch()
+        wait_until(
+            lambda: all((rendezvous / f"{proc.pid}.outcome").exists() for proc in processes),
+            timeout=30, what="both dispatch processes report admission",
+        )
+        outcomes = [json.loads((rendezvous / f"{proc.pid}.outcome").read_text()) for proc in processes]
+        admissions = sum(result["status"] == "dispatched" for result in outcomes)
+        assert all((rendezvous / f"{proc.pid}.done").exists() for proc in processes)
+        assert admissions <= 1, f"cap=1 shared-profile invariant violated: {admissions} admitted"
+    finally:
+        for proc in processes:
+            proc.send_signal(__import__("signal").SIGUSR1)
+        for proc in processes:
+            try:
+                stdout, stderr = proc.communicate(timeout=35)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                stdout, stderr = proc.communicate(timeout=5)
+            assert proc.returncode == 0, f"dispatcher exited {proc.returncode}: {stdout} {stderr}"
 
 
 def test_concurrent_dispatch_respects_capacity():
