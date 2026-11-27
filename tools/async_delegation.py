@@ -211,6 +211,7 @@ def _reserve_dispatch(record: dict[str, Any], capacity: int) -> bool:
         from gateway.status import get_process_start_time
         started = get_process_start_time(os.getpid())
     except Exception:
+        logger.exception("Could not capture async delegation owner start time")
         started = None
     task_payload = {key: record.get(key) for key in ("goal", "goals", "context", "toolsets", "role", "model", "is_batch", "task_indexes", "task_transcripts", *_ROUTING_KEYS) if key in record}
     try:

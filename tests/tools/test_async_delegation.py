@@ -260,11 +260,13 @@ def test_dispatch_capacity_is_scoped_to_profile_home(tmp_path):
     finally:
         first_gate.set()
         second_gate.set()
+    expected_ids = {first["delegation_id"], second["delegation_id"]}
     completed_ids = set()
-    for delegation_id in (first["delegation_id"], second["delegation_id"]):
-        event = _drain_for(delegation_id)
-        assert event is not None
-        completed_ids.add(event["delegation_id"])
+    deadline = time.monotonic() + 5.0
+    while completed_ids != expected_ids and time.monotonic() < deadline:
+        event = _drain_one(timeout=max(0.0, deadline - time.monotonic()))
+        if event and event.get("delegation_id") in expected_ids:
+            completed_ids.add(event["delegation_id"])
     assert completed_ids == {first["delegation_id"], second["delegation_id"]}
 
 
