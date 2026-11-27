@@ -1061,7 +1061,11 @@ def _dispatch_admitted(
     with _records_lock:
         if any((field, record[field]) in _refused_by for field in _FENCED_FIELDS):
             return {"status": "rejected", "error": "This session was closed (exit or /new): no new background work."}
-        active_slots = {r.get("slot_key") or r["delegation_id"] for r in _records.values() if r.get("status") in _ACTIVE_STATES}
+        active_slots = {
+            r.get("slot_key") or r["delegation_id"]
+            for r in _records.values()
+            if r.get("status") in _ACTIVE_STATES and r.get("_home") == record["_home"]
+        }
         if record["slot_key"] not in active_slots and len(active_slots) >= max_async_children:
             return {"status": "rejected", "error": capacity_error}
         _records[delegation_id] = record

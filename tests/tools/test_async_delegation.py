@@ -221,6 +221,53 @@ def test_dispatch_rejected_at_capacity():
     ev.set()
 
 
+def test_dispatch_capacity_is_scoped_to_profile_home(tmp_path):
+    """A live dispatch in one home must not consume another home's local cap."""
+    from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+
+    first_home = tmp_path / "profile-a"
+    second_home = tmp_path / "profile-b"
+    first_home.mkdir()
+    second_home.mkdir()
+    first_gate = threading.Event()
+    second_gate = threading.Event()
+
+    def blocker(gate):
+        gate.wait(timeout=60)
+        return {"status": "completed", "summary": "done"}
+
+    try:
+        first_token = set_hermes_home_override(first_home)
+        try:
+            first = ad.dispatch_async_delegation(
+                goal="profile A", context=None, toolsets=None, role="leaf", model="m",
+                session_key="", runner=lambda: blocker(first_gate), max_async_children=1,
+            )
+        finally:
+            reset_hermes_home_override(first_token)
+        assert first["status"] == "dispatched"
+
+        second_token = set_hermes_home_override(second_home)
+        try:
+            second = ad.dispatch_async_delegation(
+                goal="profile B", context=None, toolsets=None, role="leaf", model="m",
+                session_key="", runner=lambda: blocker(second_gate), max_async_children=1,
+            )
+        finally:
+            reset_hermes_home_override(second_token)
+
+        assert second["status"] == "dispatched", second
+    finally:
+        first_gate.set()
+        second_gate.set()
+    completed_ids = set()
+    for delegation_id in (first["delegation_id"], second["delegation_id"]):
+        event = _drain_for(delegation_id)
+        assert event is not None
+        completed_ids.add(event["delegation_id"])
+    assert completed_ids == {first["delegation_id"], second["delegation_id"]}
+
+
 def test_cross_process_profile_admission_honors_shared_capacity(tmp_path):
     """Two independent processes reserve one slot in the canonical profile ledger."""
     import signal
