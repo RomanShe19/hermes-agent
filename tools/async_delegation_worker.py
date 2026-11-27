@@ -80,3 +80,6 @@ class WorkerDelegationLedger:
 
     def unscheduled(self, delegation_id):
         return call_off_event_loop(self.store._apply, 'delegation.unscheduled', {'delegation_id': delegation_id})['value']
+
+    def settle(self, delegation_id):
+        return call_off_event_loop(self.store._apply, 'delegation.settle', {'delegation_id': delegation_id})['value']

@@ -1252,17 +1252,19 @@ def _finalize(delegation_id: str, result: Any, status: str) -> None:
             _records[delegation_id].pop("_context", None)
             _records[delegation_id].pop("_finished_children", None)
         _prune_completed_locked()
-    if not snapshot.get("_stall_stopped"):
-        _settle_capacity(delegation_id, status)
+    # Capacity is held until worker_done observes the executor future's actual exit.
 
 
 def _settle_capacity(delegation_id: str, status: str = "completed") -> None:
-    """Release a local-ledger slot only once its executor future has actually exited."""
+    """Release the owned reservation only after its executor future has exited."""
     try:
-        if not worker_ledger():
+        remote = worker_ledger()
+        if remote:
+            remote.settle(delegation_id)
+        else:
             now = time.time()
             with _DB_LOCK, _transaction() as conn:
-                conn.execute("UPDATE async_delegations SET reservation_state='released', completed_at=COALESCE(completed_at, ?), updated_at=? WHERE delegation_id=?", (now, now, delegation_id))
+                conn.execute("UPDATE async_delegations SET reservation_state='released', updated_at=? WHERE delegation_id=? AND reservation_state='held'", (now, delegation_id))
     except Exception:
         logger.warning("Async delegation %s: could not settle capacity reservation", delegation_id, exc_info=True)
 

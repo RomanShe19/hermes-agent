@@ -189,6 +189,16 @@ def _unscheduled(db, conn, session_id, payload, *, execution_id):
     return {'value': None}
 
 
+def _settle(db, conn, session_id, payload, *, execution_id):
+    _shape(payload, {'delegation_id'})
+    row = _owned(conn, session_id, execution_id, payload['delegation_id'])
+    if row['reservation_state'] != 'held':
+        return {'value': False}
+    conn.execute("UPDATE async_delegations SET reservation_state='released',updated_at=? WHERE delegation_id=? AND reservation_state='held'",
+                 (time.time(), payload['delegation_id']))
+    return {'value': True}
+
+
 def worker_delegation_handlers(execution_id, worker_pid, worker_birth, *, limits=None, refused=None):
     """Register these handlers only after gateway worker identity verification."""
     _text(execution_id)
@@ -197,7 +207,7 @@ def worker_delegation_handlers(execution_id, worker_pid, worker_birth, *, limits
     _number(worker_birth)
     handlers = {name: partial(fn, execution_id=execution_id) for name, fn in {
         'complete': _complete, 'child': _child, 'read': _read, 'claim': _claim,
-        'unscheduled': _unscheduled}.items()}
+        'unscheduled': _unscheduled, 'settle': _settle}.items()}
     handlers['dispatch'] = partial(_dispatch, execution_id=execution_id, worker_pid=worker_pid, worker_birth=worker_birth, limits=limits, refused=refused)
     handlers.update({name: partial(_delivery, execution_id=execution_id, action=name) for name in _DELIVERY_UPDATES})
     return {'delegation.' + name: handler for name, handler in handlers.items()}

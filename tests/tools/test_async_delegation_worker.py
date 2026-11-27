@@ -64,6 +64,7 @@ def test_real_dispatch_uses_owner_receipt_before_scheduling(tmp_path, monkeypatc
     from hermes_constants import reset_hermes_home_override, set_hermes_home_override
     from tools import async_delegation_worker as worker_adapter
     token = set_hermes_home_override(home)
+    executor = None
     try:
         store = RuntimeSessionStore(transport, scope, tmp_path / 'outbox')
         monkeypatch.setattr(runtime_session_store, '_worker_process', True)
@@ -73,31 +74,52 @@ def test_real_dispatch_uses_owner_receipt_before_scheduling(tmp_path, monkeypatc
         from tools.async_delegation_worker import WorkerDelegationLedger
         monkeypatch.setattr(ledger, 'worker_ledger', lambda: WorkerDelegationLedger(store))
         ledger._records = {}
-        monkeypatch.setattr(ledger, '_get_executor', lambda count: ThreadPoolExecutor(max_workers=count))
+        executor = ThreadPoolExecutor(max_workers=2)
+        monkeypatch.setattr(ledger, '_get_executor', lambda count: executor)
         first = ledger.dispatch_async_delegation(goal='inert', context=None, toolsets=None, role='leaf',
             model=None, session_key='', parent_session_id='parent', runner=lambda: (entered.set(), release.wait(), {'status': 'completed'})[-1],
             max_async_children=2)
         assert first['status'] == 'dispatched'
         assert entered.wait(5)
+        # A terminal notice is not evidence that the executor has exited.
+        ledger._finalize(first['delegation_id'], {'status': 'stalled', 'error': 'forced'}, 'stalled')
+        with db._read_ctx() as conn:
+            assert conn.execute('SELECT state FROM async_delegations WHERE delegation_id=?', (first['delegation_id'],)).fetchone()['state'] == 'stalled'
+        third = ledger.dispatch_async_delegation(goal='still-held', context=None, toolsets=None, role='leaf',
+            model=None, session_key='', parent_session_id='parent', runner=lambda: pytest.fail('held runner capacity was reused'),
+            max_async_children=2)
+        assert third['status'] == 'rejected'
+        release.set()
+        executor.shutdown(wait=True)
+        with db._read_ctx() as conn:
+            assert conn.execute('SELECT COUNT(*) FROM worker_receipts').fetchone()[0] == 4
+            row = conn.execute('SELECT state,completed_at,reservation_state FROM async_delegations WHERE delegation_id=?', (first['delegation_id'],)).fetchone()
+            assert (row['state'], row['reservation_state']) == ('stalled', 'released')
+            assert row['completed_at'] is not None
         second = ledger.dispatch_async_delegation(goal='refused', context=None, toolsets=None, role='leaf',
             model=None, session_key='', parent_session_id='parent', runner=lambda: pytest.fail('refused runner scheduled'),
             max_async_children=2)
         assert second['status'] == 'rejected'
         assert entered.is_set()
+        assert store._apply('delegation.settle', {'delegation_id': first['delegation_id']})['value'] is False
+        with pytest.raises(Exception):
+            other_store = RuntimeSessionStore(transport, dict(scope, execution_id='worker-foreign'), tmp_path / 'foreign-outbox')
+            other_store._apply('delegation.settle', {'delegation_id': first['delegation_id']})
         with db._read_ctx() as conn:
-            rows = conn.execute('SELECT delegation_id FROM async_delegations').fetchall()
-            assert len(rows) == 1 and rows[0]['delegation_id'] == first['delegation_id']
-            assert conn.execute('SELECT COUNT(*) FROM worker_receipts').fetchone()[0] == 2
+            assert conn.execute('SELECT COUNT(*) FROM worker_receipts').fetchone()[0] == 7
+            assert conn.execute('SELECT COUNT(*) FROM async_delegations').fetchone()[0] == 1
         assert store.retry_pending() == []
         assert store._apply('delegation.dispatch', {
             'delegation_id': 'retry-new-id', 'task': {'goal': 'retry'},
             'dispatched_at': time.time(), 'parent_session_id': 'parent', 'session_key': '',
-            'origin_ui_session_id': '', 'origin_session_id': ''})['value'] is False
+            'origin_ui_session_id': '', 'origin_session_id': ''})['value'] is True
         with db._read_ctx() as conn:
-            assert conn.execute('SELECT COUNT(*) FROM async_delegations').fetchone()[0] == 1
-            assert conn.execute('SELECT COUNT(*) FROM worker_receipts').fetchone()[0] == 3
+            assert conn.execute('SELECT COUNT(*) FROM async_delegations').fetchone()[0] == 2
+            assert conn.execute('SELECT COUNT(*) FROM worker_receipts').fetchone()[0] == 8
     finally:
         release.set()
+        if executor is not None:
+            executor.shutdown(wait=True)
         reset_hermes_home_override(token)
         ledger._records = original_records
         if 'store' in locals():
