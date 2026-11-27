@@ -187,6 +187,10 @@ def test_remote_dispatch_recovers_verified_dead_owner_but_preserves_terminal_res
             assert dispatch('holder', 'parent', 1, 'dead-owner', holder.pid, holder_birth) == {'value': True}
             with closing(sqlite3.connect(path)) as conn:
                 conn.execute("UPDATE async_delegations SET dispatched_at=0,updated_at=0 WHERE delegation_id='dead-owner'")
+                conn.commit()
+            with db._read_ctx() as conn:
+                timestamps = conn.execute("SELECT dispatched_at,updated_at FROM async_delegations WHERE delegation_id='dead-owner'").fetchone()
+                assert tuple(timestamps) == (0.0, 0.0)
             assert dispatch('successor', 'successor', 1, 'blocked-live', os.getpid(), worker_birth(psutil.Process())) == {'value': False}
             event = {'type': 'async_delegation', 'delegation_id': 'dead-owner', 'status': 'completed',
                 'completed_at': time.time(), 'parent_session_id': 'parent', 'session_key': '',

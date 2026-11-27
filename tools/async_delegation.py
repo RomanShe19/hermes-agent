@@ -1072,6 +1072,9 @@ def _dispatch_admitted(
     with _records_lock:
         if any((field, record[field]) in _refused_by for field in _FENCED_FIELDS):
             return {"status": "rejected", "error": "This session was closed (exit or /new): no new background work."}
+        existing = _records.get(delegation_id)
+        if existing is not None and existing.get("status") in _ACTIVE_STATES:
+            return {"status": "rejected", "error": capacity_error}
         active_slots = {
             r.get("slot_key") or r["delegation_id"]
             for r in _records.values()

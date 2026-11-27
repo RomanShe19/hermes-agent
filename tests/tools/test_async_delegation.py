@@ -1272,20 +1272,35 @@ def test_ungrouped_task_completes_alone_and_group_completes_together(monkeypatch
 def test_live_reservation_cannot_be_replaced_or_released_by_stale_owner(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     gate = threading.Event()
+    runner_finished = threading.Event()
+    def runner():
+        try:
+            gate.wait(timeout=10)
+            return {"results": []}
+        finally:
+            runner_finished.set()
     common = dict(goals=["held task"], context=None, toolsets=None, role="leaf", model="m", session_key="",
-                  runner=lambda: (gate.wait(timeout=10), {"results": []})[1], max_async_children=1)
+                  runner=runner, max_async_children=1)
     first = ad.dispatch_async_delegation_batch(delegation_id="held-owner", **common)
     assert first["status"] == "dispatched"
     replaced = ad.dispatch_async_delegation_batch(delegation_id="held-owner", **common)
     assert replaced["status"] == "rejected"
     with ad._transaction() as conn:
         before = conn.execute("SELECT owner_pid, owner_started_at, dispatched_at, reservation_state FROM async_delegations WHERE delegation_id=?", ("held-owner",)).fetchone()
+    ad._settle_capacity("held-owner", owner_pid=before[0], owner_started_at="mismatch", dispatched_at=before[2])
+    with ad._transaction() as conn:
+        same_pid_after = conn.execute("SELECT owner_pid, owner_started_at, dispatched_at, reservation_state FROM async_delegations WHERE delegation_id=?", ("held-owner",)).fetchone()
+    assert same_pid_after == before
     ad._settle_capacity("held-owner", owner_pid=-1, owner_started_at="mismatch", dispatched_at=-1)
     with ad._transaction() as conn:
         after = conn.execute("SELECT owner_pid, owner_started_at, dispatched_at, reservation_state FROM async_delegations WHERE delegation_id=?", ("held-owner",)).fetchone()
     assert after == before
     gate.set()
+    assert runner_finished.wait(timeout=5)
     assert wait_until(lambda: ad.active_count() == 0, timeout=5)
+    with ad._transaction() as conn:
+        terminal = conn.execute("SELECT state FROM async_delegations WHERE delegation_id=?", ("held-owner",)).fetchone()
+    assert terminal[0] == "completed"
 
 
 def test_units_of_one_call_share_a_single_capacity_slot():
@@ -1506,6 +1521,30 @@ def test_persist_failure_still_delivers_result_and_frees_slot(monkeypatch):
     assert ad.active_count() == 0
     with ad._records_lock:
         assert ad._records[res["delegation_id"]]["status"] == "completed"
+
+
+def test_admission_write_failure_never_dispatches_runner(tmp_path, monkeypatch):
+    """A real SQLite write denial before reservation must fail closed."""
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    original_connect = ad._connect
+    def query_only_connect():
+        conn = original_connect()
+        conn.execute("PRAGMA query_only=ON")
+        return conn
+    monkeypatch.setattr(ad, "_connect", query_only_connect)
+    started = threading.Event()
+
+    with pytest.raises(sqlite3.OperationalError, match="readonly"):
+        ad.dispatch_async_delegation(
+            goal="must not start", context=None, toolsets=None, role="leaf", model="m",
+            session_key="", runner=lambda: (started.set() or {"status": "completed"}),
+            max_async_children=1,
+        )
+
+    assert not started.is_set()
+    assert ad.active_count() == 0
+    with sqlite3.connect(tmp_path / "state.db") as check:
+        assert check.execute("SELECT COUNT(*) FROM async_delegations").fetchone() == (0,)
 
 
 def test_prune_never_evicts_live_records():
