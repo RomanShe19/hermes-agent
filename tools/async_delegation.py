@@ -1133,11 +1133,13 @@ def _dispatch_admitted(
                     _finalize(delegation_id, crash_result("Worker cancelled before start", 0), "interrupted")
                 from agent.runtime_scope import bind_profile_scope
                 with bind_profile_scope(reservation_home.parent):
-                    if reservation_identity:
+                    if worker_ledger():
+                        _settle_capacity(delegation_id)
+                    elif reservation_identity:
                         _settle_capacity(delegation_id, owner_pid=reservation_identity[0],
                                          owner_started_at=reservation_identity[1],
                                          dispatched_at=reservation_identity[2])
-                    # Missing captured identity fails closed; never infer ownership from a
+                    # Missing local identity fails closed; never infer ownership from a
                     # possibly replaced durable row.
             finally:
                 retirement.release()
@@ -1274,7 +1276,7 @@ def _settle_capacity(delegation_id: str, status: str = "completed", *, owner_pid
     try:
         remote = worker_ledger()
         if remote:
-            return
+            remote.settle(delegation_id)
         else:
             now = time.time()
             with _DB_LOCK, _transaction() as conn:
