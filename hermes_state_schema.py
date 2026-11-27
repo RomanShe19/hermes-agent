@@ -1431,5 +1431,6 @@ def reconcile_state_schema(conn: sqlite3.Connection) -> None:
     apply_declared_schema(conn.cursor())
     from hermes_cli.sqlite_util import add_column_if_missing
     add_column_if_missing(conn, "async_delegations", "capacity_slot", "capacity_slot TEXT NOT NULL DEFAULT ''")
+    add_column_if_missing(conn, "async_delegations", "reservation_state", "reservation_state TEXT NOT NULL DEFAULT 'held'")
     if conn.in_transaction:
         conn.commit()

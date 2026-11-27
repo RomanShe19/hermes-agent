@@ -390,6 +390,61 @@ def test_stalled_runner_is_interrupted_then_finalized(monkeypatch):
     assert _drain_one(timeout=0.5) is None
 
 
+def test_forced_stall_keeps_capacity_until_runner_exits_in_original_home(tmp_path, monkeypatch):
+    from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+
+    home = tmp_path / "stall-home"
+    other = tmp_path / "other-home"
+    home.mkdir()
+    other.mkdir()
+    entered, release = threading.Event(), threading.Event()
+    monkeypatch.setattr(ad, "_STALE_CHECK_INTERVAL", 60.0)
+    monkeypatch.setattr(ad, "_STALE_IDLE_SECONDS", 60.0)
+    monkeypatch.setattr(ad, "_STALE_IN_TOOL_SECONDS", 60.0)
+    monkeypatch.setattr(ad, "_STALL_GRACE_SECONDS", 0.0)
+    token = set_hermes_home_override(home)
+    try:
+        first = ad.dispatch_async_delegation(
+            goal="held runner", context=None, toolsets=None, role="leaf", model="m",
+            session_key="", runner=lambda: (entered.set(), release.wait(), {"status": "completed"})[-1],
+            max_async_children=1, progress_fn=lambda: ((0, None), False))
+        assert first["status"] == "dispatched"
+        assert entered.wait(5)
+        with ad._records_lock:
+            record = ad._records[first["delegation_id"]]
+            record.update(status="stalling", _progress_ts=time.time() - 100, _started=True,
+                          _stall_quiet_seconds=100.0, _stall_threshold_seconds=60.0, _stall_in_tool=False)
+        ad._finalize(first["delegation_id"], {"status": "stalled", "error": "stopped responding"}, "stalled")
+        event = _drain_for(first["delegation_id"])
+        assert event and event["status"] == "stalled"
+        rejected = ad.dispatch_async_delegation(
+            goal="must reject", context=None, toolsets=None, role="leaf", model="m",
+            session_key="", runner=lambda: {"status": "completed"}, max_async_children=1)
+        assert rejected["status"] == "rejected", rejected
+        release.set()
+        reset_hermes_home_override(token)
+        token = set_hermes_home_override(other)
+        assert wait_until(lambda: _reserve_state(home, first["delegation_id"]) == "released", timeout=5)
+        reset_hermes_home_override(token)
+        token = set_hermes_home_override(home)
+        admitted = ad.dispatch_async_delegation(
+            goal="after exit", context=None, toolsets=None, role="leaf", model="m",
+            session_key="", runner=lambda: {"status": "completed"}, max_async_children=1)
+        assert admitted["status"] == "dispatched", admitted
+    finally:
+        release.set()
+        reset_hermes_home_override(token)
+
+
+def _reserve_state(home, delegation_id):
+    conn = sqlite3.connect(home / "state.db")
+    try:
+        row = conn.execute("SELECT reservation_state FROM async_delegations WHERE delegation_id=?", (delegation_id,)).fetchone()
+        return row[0] if row else None
+    finally:
+        conn.close()
+
+
 def test_progressing_runner_is_never_stalled(monkeypatch):
     """A child that keeps advancing is left alone no matter how long it runs."""
     _fast_stale_monitor(monkeypatch)

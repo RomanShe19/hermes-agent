@@ -219,7 +219,7 @@ def _reserve_dispatch(record: dict[str, Any], capacity: int) -> bool:
     except OSError:
         pass
     with _DB_LOCK, _transaction_immediate() as conn:
-        rows = conn.execute("SELECT delegation_id, capacity_slot, owner_pid, owner_started_at FROM async_delegations WHERE state='running'").fetchall()
+        rows = conn.execute("SELECT delegation_id, capacity_slot, owner_pid, owner_started_at FROM async_delegations WHERE state='running' OR reservation_state='held'").fetchall()
         alive = _owner_liveness()
         slots = set()
         stale = []
@@ -231,14 +231,14 @@ def _reserve_dispatch(record: dict[str, Any], capacity: int) -> bool:
             else:
                 slots.add(slot or rid)
         if stale:
-            conn.executemany("UPDATE async_delegations SET state='unknown', completed_at=?, updated_at=? WHERE delegation_id=? AND state='running'", [(now, now, rid) for rid in stale])
+            conn.executemany("UPDATE async_delegations SET state='unknown', reservation_state='released', completed_at=?, updated_at=? WHERE delegation_id=?", [(now, now, rid) for rid in stale])
         slot = record.get("slot_key") or record["delegation_id"]
         if slot not in slots and len(slots) >= capacity:
             return False
         conn.execute("""INSERT OR REPLACE INTO async_delegations
             (delegation_id, origin_session, origin_ui_session_id, parent_session_id, state, dispatched_at, updated_at,
-             delivery_state, delivery_attempts, owner_pid, owner_started_at, task_json, origin_session_id, capacity_slot)
-            VALUES (?, ?, ?, ?, 'running', ?, ?, 'pending', 0, ?, ?, ?, ?, ?)""",
+             delivery_state, delivery_attempts, owner_pid, owner_started_at, task_json, origin_session_id, capacity_slot, reservation_state)
+            VALUES (?, ?, ?, ?, 'running', ?, ?, 'pending', 0, ?, ?, ?, ?, ?, 'held')""",
             (record['delegation_id'], record.get('session_key',''), record.get('origin_ui_session_id',''), record.get('parent_session_id'), record['dispatched_at'], now, os.getpid(), started, json.dumps(task_payload), record.get('origin_session_id',''), slot))
     _prune_durable_records()
     return True
@@ -297,22 +297,22 @@ def _prune_durable_records() -> None:
     cutoff = time.time() - _DURABLE_RETENTION_SECONDS
     with _DB_LOCK, _transaction() as conn:
         conn.execute(
-            "DELETE FROM async_delegations WHERE delivery_state='delivered' AND updated_at < ?" + keep, (cutoff,))
+            "DELETE FROM async_delegations WHERE delivery_state='delivered' AND reservation_state!='held' AND updated_at < ?" + keep, (cutoff,))
         terminal_count = conn.execute(
-            "SELECT COUNT(*) FROM async_delegations WHERE state!='running'" + keep).fetchone()[0]
+            "SELECT COUNT(*) FROM async_delegations WHERE state!='running' AND reservation_state!='held'" + keep).fetchone()[0]
         if terminal_count > _MAX_RETAINED_COMPLETED:
             conn.execute(f"""DELETE FROM async_delegations WHERE delegation_id IN (
                      SELECT delegation_id FROM async_delegations
-                     WHERE state!='running'{keep}
+                     WHERE state!='running' AND reservation_state!='held'{keep}
                      ORDER BY CASE delivery_state WHEN 'delivered' THEN 0 ELSE 1 END,
                               updated_at ASC LIMIT ?
                    )""", (terminal_count - _MAX_RETAINED_COMPLETED,))
         pending_count = conn.execute("""SELECT COUNT(*) FROM async_delegations
-               WHERE state!='running' AND delivery_state='pending'""").fetchone()[0]
+               WHERE state!='running' AND reservation_state!='held' AND delivery_state='pending'""").fetchone()[0]
         if pending_count > _MAX_DURABLE_PENDING:
             conn.execute("""DELETE FROM async_delegations WHERE delegation_id IN (
                      SELECT delegation_id FROM async_delegations
-                     WHERE state!='running' AND delivery_state='pending'
+                     WHERE state!='running' AND reservation_state!='held' AND delivery_state='pending'
                      ORDER BY updated_at ASC LIMIT ?
                    )""", (pending_count - _MAX_DURABLE_PENDING,))
 
@@ -1113,13 +1113,16 @@ def _dispatch_admitted(
     # reservation too: the stall monitor may finalize its registry record before it really exits.
     retirement.acquire()
     try:
+        reservation_home = _db_path()
         future = executor.submit(propagate_context_to_thread(_worker))
         def worker_done(completed):
             try:
                 lease.release()
                 if completed.cancelled():
                     _finalize(delegation_id, crash_result("Worker cancelled before start", 0), "interrupted")
-                _settle_capacity(delegation_id)
+                from agent.runtime_scope import bind_profile_scope
+                with bind_profile_scope(reservation_home.parent):
+                    _settle_capacity(delegation_id)
             finally:
                 retirement.release()
 
@@ -1256,7 +1259,7 @@ def _settle_capacity(delegation_id: str, status: str = "completed") -> None:
         if not worker_ledger():
             now = time.time()
             with _DB_LOCK, _transaction() as conn:
-                conn.execute("UPDATE async_delegations SET state=?, completed_at=?, updated_at=? WHERE delegation_id=? AND state='running'", (status, now, now, delegation_id))
+                conn.execute("UPDATE async_delegations SET state=?, reservation_state='released', completed_at=COALESCE(completed_at, ?), updated_at=? WHERE delegation_id=?", (status, now, now, delegation_id))
     except Exception:
         logger.warning("Async delegation %s: could not settle capacity reservation", delegation_id, exc_info=True)
 
