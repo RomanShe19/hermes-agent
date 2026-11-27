@@ -690,11 +690,11 @@ def _notif_heartbeat_obsolete(evt: dict, emitted: set, registry) -> bool:
     """Busy turns can defer a running snapshot until after that process has exited."""
     if evt.get("type") != "heartbeat":
         return False
-    process = registry.get(evt.get("session_id", "")) if hasattr(registry, "get") else None
-    if process is None:
-        return not hasattr(registry, "get")
     delivered = ("delivered", *_notification_event_dedup_key(evt))
-    return process.exited or delivered in emitted
+    if delivered in emitted:
+        return True
+    process = registry.get(evt.get("session_id", "")) if hasattr(registry, "get") else None
+    return process is None or process.exited
 
 
 def _notif_handle_event(sid, session, evt, emitted, registry, fmt, deferred, completions=None, *, owned=False) -> bool:

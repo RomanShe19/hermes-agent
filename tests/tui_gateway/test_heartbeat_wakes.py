@@ -32,7 +32,7 @@ def surface(monkeypatch):
     submits: list = []
     monkeypatch.setattr("tools.async_delegation.claim_event_delivery", lambda evt, consumer: "claimed")
     monkeypatch.setattr("tools.async_delegation.complete_event_delivery", lambda *a, **k: None)
-    monkeypatch.setattr(server, "_run_prompt_submit", lambda rid, sid, session, text, **kw: submits.append((text, kw)))
+    monkeypatch.setattr(server, "_run_prompt_submit", lambda rid, sid, session, text, **kw: submits.append((text, kw)) or True)
     monkeypatch.setattr(server, "_emit", lambda *a, **k: None)
     monkeypatch.setattr(server, "_session_owns_notification_event", lambda sid, session, evt: True)
     return submits
@@ -74,7 +74,8 @@ def test_off_mutes_process_wakes_but_subagent_results_still_land(surface, tmp_pa
 
 
 def _deliver(sid, session, event, registry, surface):
-    return server._notif_handle_event(sid, session, event, set(), registry, lambda e: "process output", None)
+    return server._notif_handle_event(sid, session, event, session.setdefault("_notification_emitted", set()),
+                                      registry, lambda e: "process output", None)
 
 
 def test_live_process_heartbeat_wakes_once(surface, monkeypatch):
@@ -91,14 +92,16 @@ def test_live_process_heartbeat_wakes_once(surface, monkeypatch):
     registry = SimpleNamespace(completion_queue=event_queue, is_completion_consumed=lambda _sid: False,
                                get=process_registry.get)
     event = {**HEARTBEAT, "session_id": proc.id, "session_key": "s"}
-    monkeypatch.setattr(server, "_notif_dispatch_event", lambda sid, target, evt, text: surface.append((text, {"display_kind": "hidden"})) or True)
-
     assert _deliver("sid", session, event, registry, surface) is True
     assert len(surface) == 1 and surface[0][1]["display_kind"] == "hidden"
     assert session["running"] is True
     assert running == {proc.id: proc}
+    monkeypatch.setattr(server, "_notif_release_turn", lambda target: (target.update(running=False), target.pop("_notif_turn_claim", None)))
+    server._notif_release_turn(session)  # model turn settled before the event is replayed
     assert _deliver("sid", session, dict(event), registry, surface) is True
     assert len(surface) == 1, "an already delivered live heartbeat must not wake twice"
+    assert session["running"] is False
+    assert running == {proc.id: proc}
 
 
 def test_stale_heartbeat_after_process_exit_does_not_wake(surface, monkeypatch):
@@ -115,12 +118,75 @@ def test_stale_heartbeat_after_process_exit_does_not_wake(surface, monkeypatch):
     session = _session()
     registry = SimpleNamespace(completion_queue=event_queue, is_completion_consumed=lambda _sid: False,
                                get=process_registry.get)
+    emitted = session.setdefault("_notification_emitted", set())
     event = {**HEARTBEAT, "session_id": proc.id, "session_key": "s"}
 
-    assert _deliver("sid", session, event, registry, surface) is True
+    assert server._notif_handle_event("sid", session, event, emitted, registry, lambda e: "process output", None) is True
     assert surface == [] and session["running"] is False, "an exited process heartbeat must not wake the model"
     assert event_queue.empty()
     assert running == {proc.id: proc}
+
+
+def test_unknown_process_heartbeat_is_suppressed(surface, monkeypatch):
+    from tools.process_registry import process_registry
+
+    event_queue = queue.Queue()
+    monkeypatch.setattr(process_registry, "completion_queue", event_queue)
+    monkeypatch.setattr(process_registry, "_running", {})
+    registry = SimpleNamespace(completion_queue=event_queue, is_completion_consumed=lambda _sid: False,
+                               get=process_registry.get)
+    session = _session()
+    event = {**HEARTBEAT, "session_id": "evicted-hb", "session_key": "s"}
+
+    assert _deliver("sid", session, event, registry, surface) is True
+    assert surface == [] and session["running"] is False
+
+
+def test_delivered_marker_suppresses_heartbeat_without_process(surface, monkeypatch):
+    from tools.process_registry import process_registry
+
+    event_queue = queue.Queue()
+    monkeypatch.setattr(process_registry, "completion_queue", event_queue)
+    monkeypatch.setattr(process_registry, "_running", {})
+    registry = SimpleNamespace(completion_queue=event_queue, is_completion_consumed=lambda _sid: False,
+                               get=process_registry.get)
+    event = {**HEARTBEAT, "session_id": "evicted-delivered", "session_key": "s"}
+    emitted = {("delivered", *server._notification_event_dedup_key(event))}
+    session = _session()
+
+    assert server._notif_handle_event("sid", session, event, emitted, registry, lambda e: "output", None) is True
+    assert surface == [] and session["running"] is False
+
+
+def test_process_exit_after_stale_check_releases_claim(surface, monkeypatch):
+    from tools.process_registry import ProcessSession, process_registry
+
+    event_queue = queue.Queue()
+    monkeypatch.setattr(process_registry, "completion_queue", event_queue)
+    running = {}
+    monkeypatch.setattr(process_registry, "_running", running)
+    proc = ProcessSession(id="race-hb", command="npm test", session_key="s", owner_task_id="s",
+                         started_at=time.time(), notify_on_complete=True)
+    running[proc.id] = proc
+    session = _session()
+    registry = SimpleNamespace(completion_queue=event_queue, is_completion_consumed=lambda _sid: False,
+                               get=process_registry.get)
+    original = server._notif_heartbeat_obsolete
+    calls = 0
+
+    def exits_after_claim(evt, emitted, current_registry):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return False
+        proc.exited = True
+        return original(evt, emitted, current_registry)
+
+    monkeypatch.setattr(server, "_notif_heartbeat_obsolete", exits_after_claim)
+    event = {**HEARTBEAT, "session_id": proc.id, "session_key": "s"}
+    assert _deliver("sid", session, event, registry, surface) is True
+    assert calls == 2
+    assert surface == [] and session["running"] is False
 
 
 def test_terminal_completion_and_error_still_deliver(surface, monkeypatch):
