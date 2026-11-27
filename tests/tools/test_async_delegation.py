@@ -1269,6 +1269,25 @@ def test_ungrouped_task_completes_alone_and_group_completes_together(monkeypatch
     assert [r["task_index"] for r in _drain_one()["results"]] == [0]
 
 
+def test_live_reservation_cannot_be_replaced_or_released_by_stale_owner(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    gate = threading.Event()
+    common = dict(goals=["held task"], context=None, toolsets=None, role="leaf", model="m", session_key="",
+                  runner=lambda: (gate.wait(timeout=10), {"results": []})[1], max_async_children=1)
+    first = ad.dispatch_async_delegation_batch(delegation_id="held-owner", **common)
+    assert first["status"] == "dispatched"
+    replaced = ad.dispatch_async_delegation_batch(delegation_id="held-owner", **common)
+    assert replaced["status"] == "rejected"
+    with ad._transaction() as conn:
+        before = conn.execute("SELECT owner_pid, owner_started_at, dispatched_at, reservation_state FROM async_delegations WHERE delegation_id=?", ("held-owner",)).fetchone()
+    ad._settle_capacity("held-owner", owner_pid=-1, owner_started_at="mismatch", dispatched_at=-1)
+    with ad._transaction() as conn:
+        after = conn.execute("SELECT owner_pid, owner_started_at, dispatched_at, reservation_state FROM async_delegations WHERE delegation_id=?", ("held-owner",)).fetchone()
+    assert after == before
+    gate.set()
+    assert wait_until(lambda: ad.active_count() == 0, timeout=5)
+
+
 def test_units_of_one_call_share_a_single_capacity_slot():
     """Splitting a call into per-task completions must not consume more pool capacity than the call did."""
     gate = threading.Event()

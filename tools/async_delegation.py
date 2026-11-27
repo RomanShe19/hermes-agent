@@ -238,6 +238,13 @@ def _reserve_dispatch(record: dict[str, Any], capacity: int) -> bool:
         slot = record.get("slot_key") or record["delegation_id"]
         if slot not in slots and len(slots) >= capacity:
             return False
+        existing = conn.execute("SELECT owner_pid, owner_started_at, dispatched_at, state, reservation_state FROM async_delegations WHERE delegation_id=?", (record["delegation_id"],)).fetchone()
+        if existing and (existing[3] == "running" or existing[4] == "held"):
+            return False
+        record["_owner_pid"] = os.getpid()
+        record["_owner_started_at"] = started
+        record["_dispatched_at"] = record["dispatched_at"]
+        record["_reservation_identity"] = (record["_owner_pid"], started, record["_dispatched_at"])
         conn.execute("""INSERT OR REPLACE INTO async_delegations
             (delegation_id, origin_session, origin_ui_session_id, parent_session_id, state, dispatched_at, updated_at,
              delivery_state, delivery_attempts, owner_pid, owner_started_at, task_json, origin_session_id, capacity_slot, reservation_state)
@@ -1118,6 +1125,7 @@ def _dispatch_admitted(
     try:
         reservation_home = _db_path()
         future = executor.submit(propagate_context_to_thread(_worker))
+        reservation_identity = record.get("_reservation_identity")
         def worker_done(completed):
             try:
                 lease.release()
@@ -1125,7 +1133,12 @@ def _dispatch_admitted(
                     _finalize(delegation_id, crash_result("Worker cancelled before start", 0), "interrupted")
                 from agent.runtime_scope import bind_profile_scope
                 with bind_profile_scope(reservation_home.parent):
-                    _settle_capacity(delegation_id)
+                    if reservation_identity:
+                        _settle_capacity(delegation_id, owner_pid=reservation_identity[0],
+                                         owner_started_at=reservation_identity[1],
+                                         dispatched_at=reservation_identity[2])
+                    # Missing captured identity fails closed; never infer ownership from a
+                    # possibly replaced durable row.
             finally:
                 retirement.release()
 
@@ -1255,16 +1268,19 @@ def _finalize(delegation_id: str, result: Any, status: str) -> None:
     # Capacity is held until worker_done observes the executor future's actual exit.
 
 
-def _settle_capacity(delegation_id: str, status: str = "completed") -> None:
+def _settle_capacity(delegation_id: str, status: str = "completed", *, owner_pid: int | None = None,
+                     owner_started_at: str | None = None, dispatched_at: float | None = None) -> None:
     """Release the owned reservation only after its executor future has exited."""
     try:
         remote = worker_ledger()
         if remote:
-            remote.settle(delegation_id)
+            return
         else:
             now = time.time()
             with _DB_LOCK, _transaction() as conn:
-                conn.execute("UPDATE async_delegations SET reservation_state='released', updated_at=? WHERE delegation_id=? AND reservation_state='held'", (now, delegation_id))
+                if owner_pid is None or owner_started_at is None or dispatched_at is None:
+                    return
+                conn.execute("UPDATE async_delegations SET reservation_state='released', updated_at=? WHERE delegation_id=? AND owner_pid=? AND owner_started_at=? AND dispatched_at=? AND reservation_state='held'", (now, delegation_id, owner_pid, owner_started_at, dispatched_at))
     except Exception:
         logger.warning("Async delegation %s: could not settle capacity reservation", delegation_id, exc_info=True)
 
