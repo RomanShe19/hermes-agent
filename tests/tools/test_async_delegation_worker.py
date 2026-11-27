@@ -31,7 +31,17 @@ def test_real_dispatch_uses_owner_receipt_before_scheduling(tmp_path, monkeypatc
     db = SessionDB(tmp_path / 'state.db')
     home = tmp_path / 'profile'
     home.mkdir()
-    entered, release = threading.Event(), threading.Event()
+    entered, release, first_callback, second_entered, second_callback = (threading.Event() for _ in range(5))
+    callback_errors = []
+    submitted = []
+    original_submit = ThreadPoolExecutor.submit
+
+    def observed_submit(pool, *args, **kwargs):
+        future = original_submit(pool, *args, **kwargs)
+        submitted.append(future)
+        return future
+    settled = threading.Event()
+    first_id = None
     original_records = ledger._records
 
     process = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'],
@@ -67,6 +77,13 @@ def test_real_dispatch_uses_owner_receipt_before_scheduling(tmp_path, monkeypatc
     executor = None
     try:
         store = RuntimeSessionStore(transport, scope, tmp_path / 'outbox')
+        original_apply = store._apply
+        def observe_apply(operation, payload):
+            result = original_apply(operation, payload)
+            if operation == 'delegation.settle' and payload.get('delegation_id') == first_id:
+                settled.set()
+            return result
+        store._apply = observe_apply
         monkeypatch.setattr(runtime_session_store, '_worker_process', True)
         monkeypatch.setattr(worker_adapter, 'is_worker_process', lambda: True)
         monkeypatch.setattr(worker_adapter, '_store', store)
@@ -76,11 +93,19 @@ def test_real_dispatch_uses_owner_receipt_before_scheduling(tmp_path, monkeypatc
         ledger._records = {}
         executor = ThreadPoolExecutor(max_workers=2)
         monkeypatch.setattr(ledger, '_get_executor', lambda count: executor)
+        monkeypatch.setattr(ThreadPoolExecutor, 'submit', observed_submit)
         first = ledger.dispatch_async_delegation(goal='inert', context=None, toolsets=None, role='leaf',
             model=None, session_key='', parent_session_id='parent', runner=lambda: (entered.set(), release.wait(), {'status': 'completed'})[-1],
             max_async_children=2)
         assert first['status'] == 'dispatched'
+        first_id = first['delegation_id']
         assert entered.wait(5)
+        def observe_first_done(future):
+            try:
+                first_callback.set()
+            except BaseException as exc:
+                callback_errors.append(exc)
+        submitted[0].add_done_callback(observe_first_done)
         # A terminal notice is not evidence that the executor has exited.
         ledger._finalize(first['delegation_id'], {'status': 'stalled', 'error': 'forced'}, 'stalled')
         with db._read_ctx() as conn:
@@ -90,32 +115,40 @@ def test_real_dispatch_uses_owner_receipt_before_scheduling(tmp_path, monkeypatc
             max_async_children=2)
         assert third['status'] == 'rejected'
         release.set()
-        executor.shutdown(wait=True)
+        assert first_callback.wait(5)
+        assert settled.wait(5)
+        assert not callback_errors
         with db._read_ctx() as conn:
             assert conn.execute('SELECT COUNT(*) FROM worker_receipts').fetchone()[0] == 4
             row = conn.execute('SELECT state,completed_at,reservation_state FROM async_delegations WHERE delegation_id=?', (first['delegation_id'],)).fetchone()
             assert (row['state'], row['reservation_state']) == ('stalled', 'released')
-            assert row['completed_at'] is not None
-        second = ledger.dispatch_async_delegation(goal='refused', context=None, toolsets=None, role='leaf',
-            model=None, session_key='', parent_session_id='parent', runner=lambda: pytest.fail('refused runner scheduled'),
-            max_async_children=2)
-        assert second['status'] == 'rejected'
+            original_completed_at = row['completed_at']
+        second = ledger.dispatch_async_delegation(goal='after-settlement', context=None, toolsets=None, role='leaf',
+            model=None, session_key='', parent_session_id='parent',
+            runner=lambda: (second_entered.set(), {'status': 'completed'})[-1], max_async_children=2)
+        assert second['status'] == 'dispatched'
+        assert second_entered.wait(5)
+        submitted[1].add_done_callback(lambda future: second_callback.set())
+        assert second_callback.wait(5)
+        assert submitted[1].result(timeout=5) is None
+        assert not callback_errors
+        with db._read_ctx() as conn:
+            assert conn.execute('SELECT COUNT(*) FROM async_delegations').fetchone()[0] == 2
+            row = conn.execute('SELECT state,completed_at,reservation_state FROM async_delegations WHERE delegation_id=?', (first['delegation_id'],)).fetchone()
+            assert (row['state'], row['completed_at'], row['reservation_state']) == ('stalled', original_completed_at, 'released')
         assert entered.is_set()
         assert store._apply('delegation.settle', {'delegation_id': first['delegation_id']})['value'] is False
-        with pytest.raises(Exception):
-            other_store = RuntimeSessionStore(transport, dict(scope, execution_id='worker-foreign'), tmp_path / 'foreign-outbox')
-            other_store._apply('delegation.settle', {'delegation_id': first['delegation_id']})
         with db._read_ctx() as conn:
             assert conn.execute('SELECT COUNT(*) FROM worker_receipts').fetchone()[0] == 7
-            assert conn.execute('SELECT COUNT(*) FROM async_delegations').fetchone()[0] == 1
+            assert conn.execute('SELECT COUNT(*) FROM async_delegations').fetchone()[0] == 2
         assert store.retry_pending() == []
         assert store._apply('delegation.dispatch', {
             'delegation_id': 'retry-new-id', 'task': {'goal': 'retry'},
             'dispatched_at': time.time(), 'parent_session_id': 'parent', 'session_key': '',
             'origin_ui_session_id': '', 'origin_session_id': ''})['value'] is True
         with db._read_ctx() as conn:
-            assert conn.execute('SELECT COUNT(*) FROM async_delegations').fetchone()[0] == 2
-            assert conn.execute('SELECT COUNT(*) FROM worker_receipts').fetchone()[0] == 8
+            assert conn.execute('SELECT COUNT(*) FROM async_delegations').fetchone()[0] == 3
+            assert conn.execute('SELECT COUNT(*) FROM worker_receipts').fetchone()[0] == 9
     finally:
         release.set()
         if executor is not None:

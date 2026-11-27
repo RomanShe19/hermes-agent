@@ -80,6 +80,10 @@ def test_failed_runner_keeps_durable_failure_after_capacity_release(tmp_path, mo
     assert result["status"] == "dispatched"
     event = _drain_for(result["delegation_id"])
     assert event["status"] == "error"
+    def reservation_released():
+        with ad._transaction() as conn:
+            return conn.execute("SELECT reservation_state FROM async_delegations WHERE delegation_id=?", (result["delegation_id"],)).fetchone()[0] == "released"
+    assert wait_until(reservation_released)
     with ad._transaction() as conn:
         row = conn.execute("SELECT state,reservation_state FROM async_delegations WHERE delegation_id=?", (result["delegation_id"],)).fetchone()
     assert row == ("error", "released")
