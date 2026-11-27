@@ -112,6 +112,24 @@ def test_legacy_terminal_rows_are_released_without_losing_history(tmp_path):
     conn.close()
 
 
+def test_generic_column_reconcile_classifies_legacy_terminal_reservation():
+    from hermes_state_schema import apply_declared_schema, reconcile_state_schema
+
+    conn = sqlite3.connect(":memory:")
+    conn.execute("""CREATE TABLE async_delegations (
+        delegation_id TEXT PRIMARY KEY, origin_session TEXT NOT NULL, origin_ui_session_id TEXT NOT NULL DEFAULT '',
+        parent_session_id TEXT, state TEXT NOT NULL, dispatched_at REAL NOT NULL, completed_at REAL,
+        updated_at REAL NOT NULL, event_json TEXT, result_json TEXT, delivery_state TEXT NOT NULL DEFAULT 'pending',
+        delivery_attempts INTEGER NOT NULL DEFAULT 0, delivered_at REAL, owner_pid INTEGER, owner_started_at INTEGER,
+        task_json TEXT, owner_execution_id TEXT, delivery_claim TEXT, delivery_claimed_at REAL,
+        origin_session_id TEXT NOT NULL DEFAULT '', capacity_slot TEXT NOT NULL DEFAULT '')""")
+    conn.execute("INSERT INTO async_delegations(delegation_id,origin_session,state,dispatched_at,updated_at) VALUES('old','', 'completed',1,1)")
+    apply_declared_schema(conn.cursor())
+    reconcile_state_schema(conn)
+    assert conn.execute("SELECT state,reservation_state FROM async_delegations WHERE delegation_id='old'").fetchone() == ('completed', 'released')
+    conn.close()
+
+
 def test_schema_init_preserves_shared_state_db_journal_mode(tmp_path):
     """The delegation ledger is a guest in state.db, not its mode owner."""
     conn = sqlite3.connect(tmp_path / "state.db")

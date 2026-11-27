@@ -742,6 +742,7 @@ class SessionSchemaMixin:
                 continue  # PRAGMA table_info returns [] for a missing table; the DDL creates it whole
             # PRAGMA table_info rows: (cid, name, type, notnull, dflt_value, pk)
             live_cols = {row[1] for row in rows}
+            added_reservation_state = table_name == "async_delegations" and "reservation_state" not in live_cols
             for col_name, col_type in declared_cols.items():
                 if col_name in live_cols:
                     continue
@@ -761,6 +762,13 @@ class SessionSchemaMixin:
                     logger.warning(
                         "reconcile %s.%s failed; store remains behind SCHEMA_SQL: %s", table_name, col_name, exc,
                     )
+            if added_reservation_state and "reservation_state" in {
+                row[1] for row in cursor.execute('PRAGMA table_info("async_delegations")')
+            }:
+                cursor.execute(
+                    "UPDATE async_delegations SET reservation_state='released' "
+                    "WHERE state IN ('completed','error','interrupted','stalled')"
+                )
 
     @staticmethod
     def _live_pk_columns(cursor: sqlite3.Cursor, table: str) -> Optional[list[str]]:
@@ -1428,12 +1436,9 @@ def reconcile_state_schema(conn: sqlite3.Connection) -> None:
     helper instead replays the canonical DDL (every statement is
     IF NOT EXISTS/idempotent) through :func:`apply_declared_schema`.
     """
-    had_reservation_state = "reservation_state" in {row[1] for row in conn.execute("PRAGMA table_info(async_delegations)")}
     apply_declared_schema(conn.cursor())
     from hermes_cli.sqlite_util import add_column_if_missing
     add_column_if_missing(conn, "async_delegations", "capacity_slot", "capacity_slot TEXT NOT NULL DEFAULT ''")
     add_column_if_missing(conn, "async_delegations", "reservation_state", "reservation_state TEXT NOT NULL DEFAULT 'held'")
-    if not had_reservation_state:
-        conn.execute("UPDATE async_delegations SET reservation_state='released' WHERE state!='running'")
     if conn.in_transaction:
         conn.commit()
